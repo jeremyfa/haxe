@@ -77,6 +77,7 @@ class Main {
 		test("conditional between a value and a Bool, as a Dynamic", testConditionalWithBool);
 		test("comparison of a call that returns a Null number", testNullCallComparedOnce);
 		test("increment of an element of an array of objects", testIncrementOfObjectElement);
+		test("safe navigation returned as a Bool", testSafeNavigationReturnedAsBool);
 		test("object literals given to structures", testObjectLiteralsForStructures);
 		test("class extending a native class", testNativeBase);
 		test("stable sort on typed storage", testSort);
@@ -841,6 +842,22 @@ class Main {
 		var results = [none.value == 5, none.value != 5, none.value > 4, none.next() <= 4, none.next() >= none.next(), some.next() == none.next()];
 		t(results.join(",") == "false,true,false,false,true,false");
 		t(none.calls == 7);
+	}
+
+	static function nameOrAlias(first:Bool, aliases:Null<Array<String>>, word:String):Bool {
+		// The last operand is typed Null<Bool>, and written as a plain Bool: nothing to unwrap
+		return first || aliases?.contains(word);
+	}
+
+	static function testSafeNavigationReturnedAsBool() {
+		t(nameOrAlias(true, null, "a"));
+		t(!nameOrAlias(false, null, "a"));
+		t(nameOrAlias(false, ["a", "b"], "b"));
+		t(!nameOrAlias(false, ["a", "b"], "c"));
+		var entries:Array<{name:String, ?aliases:Array<String>}> = [{name: "one"}, {name: "two", aliases: ["deux"]}];
+		var found = Lambda.find(entries, entry -> entry.name == "deux" || entry.aliases?.contains("deux"));
+		t(found != null && found.name == "two");
+		t(Lambda.find(entries, entry -> entry.name == "trois" || entry.aliases?.contains("trois")) == null);
 	}
 
 	static function testIncrementOfObjectElement() {

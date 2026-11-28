@@ -6522,7 +6522,10 @@ and cs_stmt_of_texpr ectx e =
 				| Some ret_t ->
 					(* General case: apply coercion and check for GADT/other casts *)
 					let ret_cs = cs_type_of_type ectx.gctx ret_t in
-					let expr_cs = cs_type_of_type ectx.gctx e.etype in
+					(* The type the C# expression really has, not the Haxe one: an expression typed Null<T>
+					   may be written as a bare T (a call cast from object, a safe navigation branch), and
+					   reading `.value` on it would not compile. *)
+					let expr_cs = cs_type_of_type ectx.gctx (get_effective_expr_type ectx.gctx e) in
 					(* Apply type coercion for Null<A> -> Null<B> conversions.
 					   This may generate a lambda IIFE which we'll optimize later. *)
 					let coerced = coerce_cs_types ~in_scope:ectx.type_params_in_scope ~fresh_temp:(fun () -> fresh_temp ectx) ectx.gctx cs_e expr_cs ret_cs in
