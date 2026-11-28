@@ -163,6 +163,12 @@ let handler =
 			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_per_file = true; dms_populate_cache = true };
 			hctx.com.report_mode <- RMDiagnostics (List.map (fun (f,_) -> f) hctx.com.file_contents);
 		);
+		"display/statistics", (fun hctx ->
+			hctx.display#set_display_file false false;
+			hctx.display#enable_display ~skip_define:true DMNone;
+			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
+			hctx.com.report_mode <- RMStatistics;
+		);
 		"display/implementation", (fun hctx ->
 			hctx.display#set_display_file false true;
 			hctx.display#enable_display (DMImplementation);
@@ -188,6 +194,14 @@ let handler =
 		"display/package", (fun hctx ->
 			hctx.display#set_display_file false false;
 			hctx.display#enable_display DMPackage;
+		);
+		"display/documentSymbols", (fun hctx ->
+			hctx.display#set_display_file false false;
+			hctx.display#enable_display (DMModuleSymbols None);
+		);
+		"display/workspaceSymbols", (fun hctx ->
+			let filter = hctx.jsonrpc#get_string_param "filter" in
+			hctx.display#enable_display (DMModuleSymbols (Some filter));
 		);
 		"display/signatureHelp", (fun hctx ->
 			hctx.display#set_display_file (hctx.jsonrpc#get_bool_param "wasAutoTriggered") true;
@@ -257,6 +271,33 @@ let handler =
 					(jobject fields)
 				) all))
 			)
+		);
+		"server/resetCache", (fun hctx ->
+			hctx.display#get_cs#clear;
+			supports_resolve := false;
+			DisplayException.reset();
+			ServerConfig.reset();
+			hctx.send_result (jobject [
+				"success", jbool true
+			]);
+		);
+		"server/resetState", (fun hctx ->
+			ServerConfig.persistent_cwd := None;
+			hctx.display#get_cs#soft_clear;
+			supports_resolve := false;
+			DisplayException.reset();
+			ServerConfig.reset();
+			hctx.send_result (jobject [
+				"success", jbool true
+			]);
+		);
+		"server/setCwd", (fun hctx ->
+			let dir = hctx.jsonrpc#get_string_param "dir" in
+			let dir = Path.get_full_path dir in
+			if not (Sys.file_exists dir && Sys.is_directory dir) then
+				hctx.send_error [jstring ("Invalid directory: " ^ dir)];
+			ServerConfig.persistent_cwd := Some dir;
+			hctx.send_result jnull
 		);
 		"server/readClassPaths", (fun hctx ->
 			hctx.com.callbacks#add_after_init_macros (fun () ->

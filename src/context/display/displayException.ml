@@ -20,6 +20,11 @@ let last_completion_result = ref (Array.make 0 (CompletionItem.make (ITModule ([
 let last_completion_pos = ref None
 let max_completion_items = ref 0
 
+let reset () =
+	last_completion_result := Array.make 0 (CompletionItem.make (ITModule ([],"")) None);
+	last_completion_pos := None;
+	max_completion_items := 0
+
 let filter_somehow ctx items kind subj =
 	let subject = match subj.s_name with
 		| None -> ""

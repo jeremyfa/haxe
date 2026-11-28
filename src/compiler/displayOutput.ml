@@ -390,5 +390,12 @@ let emit_diagnostics com =
 
 let emit_statistics tctx =
 	let stats = Statistics.collect_statistics tctx [SFFile (DisplayPosition.display_position#get).pfile] true in
-	let s = Statistics.Printer.print_statistics stats in
-	raise (Completion s)
+	match tctx.Typecore.com.Common.json_out with
+	| Some api ->
+		let json = Statistics.Printer.json_of_statistics stats in
+		DisplayPosition.display_position#reset;
+		api.send_result json;
+		raise Abort (* not reached because send_result always raises *)
+	| None ->
+		let s = Statistics.Printer.print_statistics stats in
+		raise (Completion s)

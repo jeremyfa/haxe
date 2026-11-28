@@ -330,7 +330,13 @@ let process_global_display_mode com tctx =
 					acc
 			) [] l
 		in
-		DisplayException.raise_module_symbols (DocumentSymbols.Printer.print_module_symbols com symbols filter)
+		begin match com.json_out with
+		| Some api ->
+			DisplayPosition.display_position#reset;
+			api.send_result (DocumentSymbols.Printer.json_of_module_symbols com symbols filter)
+		| None ->
+			DisplayException.raise_module_symbols (DocumentSymbols.Printer.print_module_symbols com symbols filter)
+		end
 	| _ -> ()
 
 let handle_display_after_finalization ctx tctx display_file_dot_path =

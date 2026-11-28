@@ -335,7 +335,7 @@ module Printer = struct
 		| SKVariable _ -> "variable"
 		| SKOther -> "other"
 
-	let print_statistics (kinds,relations) =
+	let json_of_statistics (kinds,relations) =
 		let files = Hashtbl.create 0 in
 		Hashtbl.iter (fun p rl ->
 			let file = Path.get_real_path p.pfile in
@@ -366,5 +366,8 @@ module Printer = struct
 				"statistics",JArray l
 			]) :: acc
 		) files [] in
-		string_of_json (JArray ja)
+		JArray ja
+
+	let print_statistics stats =
+		string_of_json (json_of_statistics stats)
 end

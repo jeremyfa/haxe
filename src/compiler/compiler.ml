@@ -672,6 +672,13 @@ module HighLevel = struct
 			else
 				code
 		in
-		let code = loop args in
+		let code = match !ServerConfig.persistent_cwd with
+			| Some dir when comm.is_server ->
+				let curdir = Unix.getcwd () in
+				(try Unix.chdir dir with _ -> ());
+				Std.finally (fun () -> try Unix.chdir curdir with _ -> ()) loop args
+			| _ ->
+				loop args
+		in
 		comm.exit code
 end

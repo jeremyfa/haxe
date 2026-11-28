@@ -51,6 +51,11 @@ class context_cache (index : int) = object(self)
 
 	(* modules *)
 
+	(* Forgets the modules, and keeps the parsed files. *)
+	method clear_modules =
+		Hashtbl.clear modules;
+		Hashtbl.clear removed_files
+
 	method find_module path =
 		Hashtbl.find modules path
 
@@ -108,6 +113,21 @@ class cache = object(self)
 	val directories : (string, cached_directory list) Hashtbl.t = Hashtbl.create 0
 	val native_libs : (string,cached_native_lib) Hashtbl.t = Hashtbl.create 0
 	val mutable tasks : (server_task PriorityQueue.t) = PriorityQueue.Empty
+
+	method clear =
+		Hashtbl.clear contexts;
+		context_list <- [];
+		Hashtbl.clear haxelib;
+		Hashtbl.clear directories;
+		Hashtbl.clear native_libs;
+		tasks <- PriorityQueue.Empty
+
+	(* Like clear, but preserves the file parse cache and directory cache within each context. *)
+	method soft_clear =
+		Hashtbl.iter (fun _ cc -> cc#clear_modules) contexts;
+		Hashtbl.clear haxelib;
+		Hashtbl.clear native_libs;
+		tasks <- PriorityQueue.Empty
 
 	(* contexts *)
 
