@@ -275,6 +275,8 @@ type report_mode =
 	| RMLegacyDiagnostics of (Path.UniqueKey.t list)
 	| RMDiagnostics of (Path.UniqueKey.t list)
 	| RMStatistics
+	| RMSemanticTokens
+	| RMInlayHints
 
 class virtual ['key,'value] lookup = object(self)
 	method virtual add : 'key -> 'value -> unit
@@ -856,6 +858,11 @@ let is_diagnostics com = match com.report_mode with
 	| RMLegacyDiagnostics _ | RMDiagnostics _ -> true
 	| _ -> false
 
+(* What is told from the typed code of a file: asked while that file, or another, has errors *)
+let is_typed_code_report com = match com.report_mode with
+	| RMSemanticTokens | RMInlayHints -> true
+	| _ -> false
+
 let disable_report_mode com =
 	let old = com.report_mode in
 	com.report_mode <- RMNone;
@@ -1231,6 +1238,8 @@ let add_diagnostics_message ?(depth = 0) com msg kind sev =
 let located_display_error com ?(depth = 0) msg =
 	if is_diagnostics com then
 		add_diagnostics_message ~depth com msg MessageKind.DKCompilerMessage MessageSeverity.Error
+	else if is_typed_code_report com then
+		()
 	else
 		com.located_error msg ~depth
 

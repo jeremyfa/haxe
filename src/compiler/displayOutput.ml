@@ -388,6 +388,28 @@ let emit_diagnostics com =
 		api.send_result diagnostics;
 		raise Abort (* not reached because send_result always raises *))
 
+let emit_semantic_tokens tctx =
+	let tokens = SemanticTokens.collect tctx (DisplayPosition.display_position#get).pfile in
+	match tctx.Typecore.com.Common.json_out with
+	| Some api ->
+		let json = SemanticTokens.json_of_tokens tokens in
+		DisplayPosition.display_position#reset;
+		api.send_result json;
+		raise Abort (* not reached because send_result always raises *)
+	| None ->
+		die "" __LOC__
+
+let emit_inlay_hints tctx =
+	let hints = InlayHints.collect tctx (DisplayPosition.display_position#get).pfile in
+	match tctx.Typecore.com.Common.json_out with
+	| Some api ->
+		let json = InlayHints.json_of_hints tctx hints in
+		DisplayPosition.display_position#reset;
+		api.send_result json;
+		raise Abort (* not reached because send_result always raises *)
+	| None ->
+		die "" __LOC__
+
 let emit_statistics tctx =
 	let stats = Statistics.collect_statistics tctx [SFFile (DisplayPosition.display_position#get).pfile] true in
 	match tctx.Typecore.com.Common.json_out with

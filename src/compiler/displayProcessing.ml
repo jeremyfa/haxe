@@ -273,7 +273,8 @@ let maybe_load_display_file_before_typing tctx display_file_dot_path = match dis
 
 let handle_display_after_typing ctx tctx display_file_dot_path =
 	let com = ctx.com in
-	if ctx.com.display.dms_kind = DMNone && ctx.has_error then raise Abort;
+	(* The typed code of a file is told with the errors there are: what could be typed is what is asked *)
+	if ctx.com.display.dms_kind = DMNone && ctx.has_error && not (is_typed_code_report ctx.com) then raise Abort;
 	begin match ctx.com.display.dms_kind,!Parser.delayed_syntax_completion with
 		| DMDefault,Some(kind,subj) -> DisplayOutput.handle_syntax_completion com kind subj
 		| _ -> ()
@@ -365,6 +366,10 @@ let handle_display_after_finalization ctx tctx display_file_dot_path =
 		DisplayOutput.emit_diagnostics com
 	| RMStatistics ->
 		DisplayOutput.emit_statistics tctx
+	| RMSemanticTokens ->
+		DisplayOutput.emit_semantic_tokens tctx
+	| RMInlayHints ->
+		DisplayOutput.emit_inlay_hints tctx
 	| RMNone ->
 		()
 	end

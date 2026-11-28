@@ -169,6 +169,18 @@ let handler =
 			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
 			hctx.com.report_mode <- RMStatistics;
 		);
+		"display/semanticTokens", (fun hctx ->
+			hctx.display#set_display_file false false;
+			hctx.display#enable_display ~skip_define:true DMNone;
+			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
+			hctx.com.report_mode <- RMSemanticTokens;
+		);
+		"display/inlayHints", (fun hctx ->
+			hctx.display#set_display_file false false;
+			hctx.display#enable_display ~skip_define:true DMNone;
+			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
+			hctx.com.report_mode <- RMInlayHints;
+		);
 		"display/implementation", (fun hctx ->
 			hctx.display#set_display_file false true;
 			hctx.display#enable_display (DMImplementation);
