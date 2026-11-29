@@ -559,6 +559,12 @@ module Inheritance = struct
 					   purpose. However, we STILL have to delay the check because at the time pending is handled, the class
 					   is not built yet. See issue #10847. *)
 					pending := (fun () -> delay ctx PConnectField check_interfaces_or_delay) :: !pending
+				| Building chain when wait_for_class_build ctx chain (fun () -> delay ctx PConnectField check_interfaces_or_delay) ->
+					(* Same situation without a macro of its own: the build of this class is running or waits for a parent
+					   whose build is running, and the passes were flushed from within that build (a build macro of a
+					   parent read a type, for instance). The fields are not there yet, the check runs again once the
+					   build is left. *)
+					()
 				| _ ->
 					check_interfaces ctx c
 			in

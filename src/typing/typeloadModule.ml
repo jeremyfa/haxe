@@ -415,34 +415,43 @@ module TypeLevel = struct
 		let prev_build_count = ref (!build_count - 1) in
 		let build() =
 			c.cl_build <- (fun()-> Building [c]);
-			let fl = TypeloadCheck.Inheritance.set_heritance ctx c herits p in
+			let fl = with_class_build ctx c (fun () -> TypeloadCheck.Inheritance.set_heritance ctx c herits p) in
 			let rec build() =
 				c.cl_build <- (fun()-> Building [c]);
-				try
-					List.iter (fun f -> f()) fl;
-					TypeloadFields.init_class ctx c p context_init d.d_flags d.d_data;
-					c.cl_build <- (fun()-> Built);
-					incr build_count;
-					List.iter (fun tp -> ignore(follow tp.ttp_type)) c.cl_params;
-					Built;
-				with TypeloadCheck.Build_canceled state ->
-					c.cl_build <- make_pass ctx build;
-					let rebuild() =
-						delay_late ctx PBuildClass (fun() -> ignore(c.cl_build()));
-					in
-					(match state with
-					| Built -> die "" __LOC__
-					| Building cl ->
-						if !build_count = !prev_build_count then typing_error ("Loop in class building prevent compiler termination (" ^ String.concat "," (List.map (fun c -> s_type_path c.cl_path) cl) ^ ")") c.cl_pos;
-						prev_build_count := !build_count;
-						rebuild();
-						Building (c :: cl)
-					| BuildMacro f ->
-						f := rebuild :: !f;
-						state);
-				| exn ->
-					c.cl_build <- (fun()-> Built);
-					raise exn
+				with_class_build ctx c (fun () ->
+					try
+						List.iter (fun f -> f()) fl;
+						TypeloadFields.init_class ctx c p context_init d.d_flags d.d_data;
+						c.cl_build <- (fun()-> Built);
+						incr build_count;
+						List.iter (fun tp -> ignore(follow tp.ttp_type)) c.cl_params;
+						Built;
+					with TypeloadCheck.Build_canceled state ->
+						c.cl_build <- make_pass ctx build;
+						let rebuild() =
+							delay_late ctx PBuildClass (fun() -> ignore(c.cl_build()));
+						in
+						(match state with
+						| Built -> die "" __LOC__
+						| Building cl ->
+							(* The class at the end of `cl` is being built further up the stack, and we got here because
+							   the passes were flushed from within its build. It cannot be done before we return, so
+							   trying again from the queue that is being flushed would only come back here, with no
+							   class built in between: that is not a loop. The retry waits for that build to be left. *)
+							if not (wait_for_class_build ctx cl rebuild) then begin
+								(* No such build is running: the state was left behind and nothing will change it. *)
+								if !build_count = !prev_build_count then typing_error ("Loop in class building prevent compiler termination (" ^ String.concat "," (List.map (fun c -> s_type_path c.cl_path) cl) ^ ")") c.cl_pos;
+								prev_build_count := !build_count;
+								rebuild();
+							end;
+							Building (c :: cl)
+						| BuildMacro f ->
+							f := rebuild :: !f;
+							state);
+					| exn ->
+						c.cl_build <- (fun()-> Built);
+						raise exn
+				)
 			in
 			build()
 		in

@@ -1,0 +1,1 @@
+class Sibling extends Mid {}

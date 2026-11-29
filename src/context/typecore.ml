@@ -78,6 +78,9 @@ type delayed_queue = {
 
 type typer_globals = {
 	delayed : delayed_queue array; (* one queue per typer pass, see `pass_index` *)
+	(* The classes whose build is running, innermost first, each with the tasks that wait for it to leave its build.
+	   See `with_class_build`. *)
+	mutable build_stack : (tclass * (unit -> unit) list ref) list;
 	mutable debug_delayed : (typer_pass * ((unit -> unit) * string * typer) list) list;
 	doinline : bool;
 	retain_meta : bool;
@@ -396,6 +399,51 @@ let delay ctx p f =
 let delay_late ctx p f =
 	let q = ctx.g.delayed.(pass_index p) in
 	q.dq_back <- f :: q.dq_back
+
+(*
+	Runs `f` as a part of the build of class `c`. While it runs, `c` is on the build stack: its state is `Building`
+	and nothing can change that before `f` returns, however many passes get flushed in the meantime (a build macro
+	that types an expression or reads a type flushes them). Tasks that need `c` built register with
+	`wait_for_class_build` instead of trying again in a queue that may be the one being flushed.
+
+	The waiting tasks live in the stack entry, so they cannot outlive the build they wait for: they run when `f`
+	returns or raises, whether the class ends up built or has its build canceled.
+*)
+let with_class_build ctx c f =
+	let g = ctx.g in
+	let waiting = ref [] in
+	g.build_stack <- (c,waiting) :: g.build_stack;
+	let leave () =
+		(match g.build_stack with
+		| _ :: l -> g.build_stack <- l
+		| [] -> ());
+		let l = List.rev !waiting in
+		waiting := [];
+		List.iter (fun f -> f()) l
+	in
+	Std.finally leave f ()
+
+(*
+	`chain` comes from the state `Building chain` of a class: its last class is the one that is really being built,
+	the others had their build canceled because of it. If the build of that class is running, `f` is kept to run
+	when it is left and the result is true. Otherwise nothing happens and the result is false.
+*)
+let wait_for_class_build ctx chain f =
+	let rec last = function
+		| [] -> None
+		| [c] -> Some c
+		| _ :: l -> last l
+	in
+	match last chain with
+	| None ->
+		false
+	| Some c ->
+		try
+			let waiting = List.assq c ctx.g.build_stack in
+			waiting := f :: !waiting;
+			true
+		with Not_found ->
+			false
 
 let delay_if_mono ctx p t f = match follow t with
 	| TMono _ ->

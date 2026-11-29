@@ -2099,6 +2099,7 @@ let rec create com =
 			global_metadata = [];
 			module_check_policies = [];
 			delayed = create_delayed ();
+			build_stack = [];
 			debug_delayed = [];
 			doinline = com.display.dms_inline && not (Common.defined com Define.NoInline);
 			retain_meta = Common.defined com Define.RetainUntypedMeta;

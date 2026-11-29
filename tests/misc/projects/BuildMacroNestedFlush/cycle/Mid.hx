@@ -1,0 +1,1 @@
+class Mid extends Low {}
