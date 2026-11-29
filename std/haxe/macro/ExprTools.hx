@@ -192,13 +192,21 @@ class ExprTools {
 					ESwitch(f(e), ret, edef == null || edef.expr == null ? edef : f(edef));
 				case EFunction(kind, func):
 					var ret = [];
-					for (arg in func.args)
-						ret.push({
+					for (arg in func.args) {
+						var copy:FunctionArg = {
 							name: arg.name,
 							opt: arg.opt,
 							type: arg.type,
-							value: opt(arg.value, f)
-						});
+							value: opt(arg.value, f),
+							meta: arg.meta
+						};
+						// Where the name is written: the compiler keeps it beside the fields of the argument, and a
+						// copy that leaves it out has an argument nothing can be told about (its definition, its uses)
+						var namePos = Reflect.field(arg, "name_pos");
+						if (namePos != null)
+							Reflect.setField(copy, "name_pos", namePos);
+						ret.push(copy);
+					}
 					EFunction(kind, {
 						args: ret,
 						ret: func.ret,
