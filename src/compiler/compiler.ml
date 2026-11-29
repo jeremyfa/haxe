@@ -291,7 +291,21 @@ let do_type ctx tctx actx =
 	com.callbacks#run com.callbacks#get_after_init_macros;
 	run_or_diagnose ctx (fun () ->
 		if com.display.dms_kind <> DMNone then DisplayTexpr.check_display_file tctx cs;
-		List.iter (fun cpath -> ignore(tctx.Typecore.g.Typecore.do_load_module tctx cpath null_pos)) (List.rev actx.classes);
+		(* What the cache holds of the file was typed for a compilation, with its constants inlined: the file is typed
+		   again the way it is after a change, so that the same text always gets the same answer. *)
+		if Common.is_typed_code_report com then cs#taint_modules DisplayPosition.display_position#get_file_key "typed code report";
+		let load cpath = ignore(tctx.Typecore.g.Typecore.do_load_module tctx cpath null_pos) in
+		begin match com.display.dms_display_file_policy,actx.classes with
+		| DFPAlso,display_file :: (_ :: _ as others) ->
+			(* The display file comes last, and most often the classes before it have loaded it already. Asking for it
+			   while they are still half built changes the order in which classes get built, which is enough to make
+			   build macros that depend on each other report a loop that a compilation does not have. *)
+			List.iter load (List.rev others);
+			Typecore.flush_pass tctx Typecore.PFinal "display file";
+			load display_file
+		| _ ->
+			List.iter load (List.rev actx.classes)
+		end;
 		Finalization.finalize tctx;
 	);
 	com.stage <- CTypingDone;

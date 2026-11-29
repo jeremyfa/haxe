@@ -800,7 +800,7 @@ module TypeBinding = struct
 				cctx.delayed_expr <- (ctx,Some r) :: cctx.delayed_expr;
 			end
 		in
-		if ctx.com.display.dms_full_typing then begin
+		if ctx.com.display.dms_full_typing || (Common.is_typed_code_report ctx.com && DisplayPosition.display_position#is_in_file (Path.UniqueKey.lazy_key ctx.m.curmod.m_extra.m_file)) then begin
 			if fctx.is_macro && not ctx.com.is_macro_context then
 				force_macro false
 			else begin

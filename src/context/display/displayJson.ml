@@ -172,13 +172,13 @@ let handler =
 		"display/semanticTokens", (fun hctx ->
 			hctx.display#set_display_file false false;
 			hctx.display#enable_display ~skip_define:true DMNone;
-			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
+			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPOnly; dms_error_policy = EPIgnore; dms_per_file = true; dms_full_typing = false; dms_force_macro_typing = false; dms_inline = false; dms_check_core_api = false };
 			hctx.com.report_mode <- RMSemanticTokens;
 		);
 		"display/inlayHints", (fun hctx ->
 			hctx.display#set_display_file false false;
 			hctx.display#enable_display ~skip_define:true DMNone;
-			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPAlso; dms_error_policy = EPIgnore; dms_per_file = true };
+			hctx.com.display <- { hctx.com.display with dms_display_file_policy = DFPOnly; dms_error_policy = EPIgnore; dms_per_file = true; dms_full_typing = false; dms_force_macro_typing = false; dms_inline = false; dms_check_core_api = false };
 			hctx.com.report_mode <- RMInlayHints;
 		);
 		"display/implementation", (fun hctx ->
