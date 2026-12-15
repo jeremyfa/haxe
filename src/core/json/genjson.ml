@@ -598,7 +598,7 @@ let generate_module_type_fields ctx inf =
 		"doc",generate_doc ctx inf.mt_doc;
 	]
 
-let generate_class ctx c =
+let generate_class ?(with_fields=true) ctx c =
 	let generate_class_kind ck =
 		let ctor,args = match ck with
 		| KNormal -> "KNormal",None
@@ -624,18 +624,19 @@ let generate_class ctx c =
 		"isInterface",jbool (has_class_flag c CInterface);
 		"superClass",jopt generate_class_relation c.cl_super;
 		"interfaces",jlist generate_class_relation c.cl_implements;
-		"fields",jlist (generate_class_field ctx CFSMember) c.cl_ordered_fields;
-		"statics",jlist (generate_class_field ctx CFSStatic) c.cl_ordered_statics;
-		"constructor",jopt (generate_class_field ctx CFSConstructor) c.cl_constructor;
-		"init",jopt (generate_texpr ctx) c.cl_init;
-		"overrides",jlist (classfield_ref ctx) (List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields);
+		"fields",jlist (generate_class_field ctx CFSMember) (if with_fields then c.cl_ordered_fields else []);
+		"statics",jlist (generate_class_field ctx CFSStatic) (if with_fields then c.cl_ordered_statics else []);
+		"constructor",jopt (generate_class_field ctx CFSConstructor) (if with_fields then c.cl_constructor else None);
+		"init",jopt (generate_texpr ctx) (if with_fields then c.cl_init else None);
+		"overrides",jlist (classfield_ref ctx) (if with_fields then List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields else []);
 		"isExtern",jbool (has_class_flag c CExtern);
 		"isFinal",jbool (has_class_flag c CFinal);
 		"isAbstract",jbool (has_class_flag c CAbstract);
 	]
 
-let generate_enum ctx e =
+let generate_enum ?(with_fields=true) ctx e =
 	let generate_enum_constructors () =
+		if not with_fields then jarray [] else
 		jarray (List.map (fun s ->
 			let ef = PMap.find s e.e_constrs in
 			generate_enum_field ctx ef
@@ -694,11 +695,13 @@ let generate_abstract ctx a =
 		"write",jopt (classfield_ref ctx) a.a_write;
 	]
 
-let generate_module_type ctx mt =
+(* [with_fields] false leaves the fields of a class out: what tells where a field comes from names its type, and a
+   completion would otherwise carry, with each of its fields, every field of the type it is declared in. *)
+let generate_module_type ?(with_fields=true) ctx mt =
 	let fields1 = generate_module_type_fields ctx (t_infos mt) in
 	let kind,fields2 = match mt with
-		| TClassDecl c -> "class",generate_class ctx c
-		| TEnumDecl e -> "enum",generate_enum ctx e
+		| TClassDecl c -> "class",generate_class ~with_fields ctx c
+		| TEnumDecl e -> "enum",generate_enum ~with_fields ctx e
 		| TTypeDecl t -> "typedef",generate_typedef ctx t
 		| TAbstractDecl a -> "abstract",generate_abstract ctx a
 	in

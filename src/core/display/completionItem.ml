@@ -292,10 +292,10 @@ module ClassFieldOrigin = struct
 
 	let to_json ctx cfo =
 		let i,args = match cfo with
-		| Self mt -> 0,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ctx mt)
-		| StaticImport mt -> 1,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ctx mt)
-		| Parent mt -> 2,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ctx mt)
-		| StaticExtension mt -> 3,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ctx mt)
+		| Self mt -> 0,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ~with_fields:false ctx mt)
+		| StaticImport mt -> 1,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ~with_fields:false ctx mt)
+		| Parent mt -> 2,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ~with_fields:false ctx mt)
+		| StaticExtension mt -> 3,if ctx.generation_mode = GMMinimum then None else Some (generate_module_type ~with_fields:false ctx mt)
 		| AnonymousStructure an -> 4,if ctx.generation_mode = GMMinimum then None else Some (generate_anon ctx an)
 		| BuiltIn -> 5,None
 		| Unknown -> 6,None
