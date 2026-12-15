@@ -292,8 +292,10 @@ let do_type ctx tctx actx =
 	run_or_diagnose ctx (fun () ->
 		if com.display.dms_kind <> DMNone then DisplayTexpr.check_display_file tctx cs;
 		(* What the cache holds of the file was typed for a compilation, with its constants inlined: the file is typed
-		   again the way it is after a change, so that the same text always gets the same answer. *)
-		if Common.is_typed_code_report com then cs#taint_modules DisplayPosition.display_position#get_file_key "typed code report";
+		   again the way it is after a change, so that the same text always gets the same answer. The cache is given
+		   back its state once the request is over, or every request after this one would type the file and what
+		   depends on it again. *)
+		if Common.is_typed_code_report com then cs#taint_modules_for_request DisplayPosition.display_position#get_file_key "typed code report";
 		let load cpath = ignore(tctx.Typecore.g.Typecore.do_load_module tctx cpath null_pos) in
 		begin match com.display.dms_display_file_policy,actx.classes with
 		| DFPAlso,display_file :: (_ :: _ as others) ->

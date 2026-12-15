@@ -1041,7 +1041,7 @@ let rec process sctx comm args =
 		wait_loop = wait_loop;
 		do_connect = do_connect;
 	} in
-	Compiler.HighLevel.entry api comm args;
+	Std.finally (fun () -> sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
 	run_delays sctx;
 	ServerMessage.stats stats (get_time() -. t0)
 

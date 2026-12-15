@@ -112,6 +112,7 @@ class cache = object(self)
 	val haxelib : (string list, string list) Hashtbl.t = Hashtbl.create 0
 	val directories : (string, cached_directory list) Hashtbl.t = Hashtbl.create 0
 	val native_libs : (string,cached_native_lib) Hashtbl.t = Hashtbl.create 0
+	val mutable request_states : (module_def * module_cache_state) list = []
 	val mutable tasks : (server_task PriorityQueue.t) = PriorityQueue.Empty
 
 	method clear =
@@ -196,6 +197,20 @@ class cache = object(self)
 				if Path.UniqueKey.lazy_key m.m_extra.m_file = file_key then m.m_extra.m_cache_state <- MSBad (Tainted reason)
 			) cc#get_modules
 		) contexts
+
+	(* Taints the modules of a file for the request being handled only. A request that types a file again whatever
+	   the cache holds of it (a typed code report) must not leave the cache worse than it found it: a tainted module
+	   stays bad, and so does every module that depends on it, until something fills the cache again. The states are
+	   kept here and given back by [restore_request_taint] once the request is over. A module given back its good
+	   state is checked again by the next request, so one that really changed is still found. *)
+	method taint_modules_for_request file_key reason =
+		if request_states = [] then
+			self#iter_modules (fun m -> request_states <- (m,m.m_extra.m_cache_state) :: request_states);
+		self#taint_modules file_key reason
+
+	method restore_request_taint =
+		List.iter (fun (m,state) -> m.m_extra.m_cache_state <- state) request_states;
+		request_states <- []
 
 	(* haxelibs *)
 
