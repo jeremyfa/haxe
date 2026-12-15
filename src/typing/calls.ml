@@ -22,6 +22,9 @@ let make_call ctx e params t ?(force_inline=false) p =
 		| _ -> params
 	in
 	try
+		(* What is told from the typed code of a file is told of the calls as they are written: a call is never
+		   replaced by the code of what it calls, forced or not, whether or not that code happens to be typed. *)
+		if Common.is_typed_code_report ctx.com then raise Exit;
 		let ethis,cl,f = match e.eexpr with
 			| TField (ethis,fa) ->
 				let co,cf = match fa with

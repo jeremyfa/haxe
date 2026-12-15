@@ -175,8 +175,11 @@ let collect (tctx : Typecore.typer) file =
 		| _ ->
 			()
 	in
+	(* Only the types of the file's own module: a module kept from the cache may hold code of this file too (what it
+	   inlined from it), typed for a compilation and not the way this request types the file *)
+	let of_file t = Path.UniqueKey.lazy_key (t_infos t).mt_module.m_extra.m_file = file_key in
 	let rec all com =
-		List.iter decl com.types;
+		List.iter (fun t -> if of_file t then decl t) com.types;
 		Option.may all (com.get_macros())
 	in
 	all com;
