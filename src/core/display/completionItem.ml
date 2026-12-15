@@ -696,6 +696,7 @@ let get_documentation item = match item.ci_kind with
 	| _ -> None
 
 let to_json ctx index item =
+	!Globals.check_request_memory ();
 	let open ClassFieldOrigin in
 	let kind,data = match item.ci_kind with
 		| ITLocal v -> "Local",generate_tvar ctx v

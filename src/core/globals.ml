@@ -208,3 +208,7 @@ let make_compiler_message msg p depth kind sev = {
 }
 
 let i32_31 = Int32.of_int 31
+
+(* Called where a request can allocate without end (each module loaded, each item of a completion written): the
+   compilation server sets it to stop a display request whose memory runs away. *)
+let check_request_memory : (unit -> unit) ref = ref (fun () -> ())

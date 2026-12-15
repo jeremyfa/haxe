@@ -765,7 +765,51 @@ let add_modules sctx ctx m p =
 
 (* Looks up the module referred to by [mpath] in the cache. If it exists, a check is made to
    determine if it's still valid. If this function returns None, the module is re-typed. *)
+(* A display request (a hover, a completion, the tokens of a file) reads the cache and types one file: it has no
+   reason to take gigabytes. One that does is running away, and on a machine that swaps it ends with the machine
+   itself. The heap is measured when such a request starts, and where it can allocate without end (each module
+   loaded, each item of a completion written, each cycle of the collector): past the limit the request is given
+   up with an error and the server goes on, and at twice the limit, when nothing let the error through, the
+   server stops (a language server starts it again). HAXE_SERVER_DISPLAY_MEMORY_MB sets the limit, 0 takes it
+   away. A compilation is never limited. *)
+exception Display_memory_limit of int
+
+let display_memory_limit =
+	lazy (match Sys.getenv_opt "HAXE_SERVER_DISPLAY_MEMORY_MB" with
+		| Some s -> (try max 0 (int_of_string (String.trim s)) with _ -> 4096)
+		| None -> 4096)
+
+(* (wherever the error ends up being told, it says what happened) *)
+let () = Printexc.register_printer (function
+	| Display_memory_limit grown -> Some (Printf.sprintf "The request was given up: it took %i MB more than the heap had when it started (limit: %i MB, see HAXE_SERVER_DISPLAY_MEMORY_MB)" grown (Lazy.force display_memory_limit))
+	| _ -> None)
+
+(* The heap when the display request being handled started, in megabytes, or -1 when none is. *)
+let display_memory_base = ref (-1)
+
+let heap_megabytes () =
+	(Gc.quick_stat()).Gc.heap_words / (1024 * 1024 / (Sys.word_size / 8))
+
+let check_display_memory () =
+	if !display_memory_base >= 0 then begin
+		let limit = Lazy.force display_memory_limit in
+		if limit > 0 then begin
+			let grown = heap_megabytes() - !display_memory_base in
+			if grown > 2 * limit then begin
+				prerr_endline (Printf.sprintf "The display request took %i MB more than the heap had (limit: %i MB, see HAXE_SERVER_DISPLAY_MEMORY_MB): the server stops" grown limit);
+				exit 3
+			end else if grown > limit then begin
+				(* Told once: what catches it and goes on meets the hard limit above *)
+				display_memory_base := !display_memory_base - limit;
+				raise (Display_memory_limit grown)
+			end
+		end
+	end
+
+let display_memory_alarm = lazy (ignore(Gc.create_alarm check_display_memory))
+
 let type_module sctx (ctx:Typecore.typer) mpath p =
+	check_display_memory();
 	let t = Timer.timer ["server";"module cache"] in
 	let com = ctx.Typecore.com in
 	let cc = CommonCache.get_cache com in
@@ -1041,7 +1085,10 @@ let rec process sctx comm args =
 		wait_loop = wait_loop;
 		do_connect = do_connect;
 	} in
-	Std.finally (fun () -> sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
+	Lazy.force display_memory_alarm;
+	Globals.check_request_memory := check_display_memory;
+	if List.mem "--display" args then display_memory_base := heap_megabytes();
+	Std.finally (fun () -> display_memory_base := (-1); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
 	run_delays sctx;
 	ServerMessage.stats stats (get_time() -. t0)
 
