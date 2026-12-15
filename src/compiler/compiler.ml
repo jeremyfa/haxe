@@ -295,7 +295,18 @@ let do_type ctx tctx actx =
 		   again the way it is after a change, so that the same text always gets the same answer. The cache is given
 		   back its state once the request is over, or every request after this one would type the file and what
 		   depends on it again. *)
-		if Common.is_typed_code_report com then cs#taint_modules_for_request DisplayPosition.display_position#get_file_key "typed code report";
+		if Common.is_typed_code_report com then begin
+			(* The same text was typed by the request just before, for its tokens or its hints: what it kept is told *)
+			let name = match com.report_mode with RMSemanticTokens -> "semanticTokens" | _ -> "inlayHints" in
+			begin match DisplayOutput.find_report_answer com name,com.json_out with
+			| Some json,Some api ->
+				DisplayPosition.display_position#reset;
+				api.send_result json
+			| _ ->
+				()
+			end;
+			cs#taint_modules_for_request DisplayPosition.display_position#get_file_key "typed code report"
+		end;
 		let load cpath = ignore(tctx.Typecore.g.Typecore.do_load_module tctx cpath null_pos) in
 		begin match com.display.dms_display_file_policy,actx.classes with
 		| DFPAlso,display_file :: (_ :: _ as others) ->

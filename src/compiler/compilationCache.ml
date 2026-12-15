@@ -28,6 +28,29 @@ class context_cache (index : int) = object(self)
 	val modules : (path,module_def) Hashtbl.t = Hashtbl.create 0
 	val removed_files = Hashtbl.create 0
 	val mutable json = JNull
+	(* What was told last from the typed code of a file (its semantic tokens, its inlay hints): the key of the
+	   request (the file and the texts it came with), each answer by its name, and the files that were read to
+	   type it with their times. The tokens and the hints of a text are asked one after the other, and typing the
+	   file for each of them types everything that depends on it twice. *)
+	val mutable report_answers : (string * (string * Json.t) list * (string * float) list) option = None
+
+	method find_report_answer key name =
+		match report_answers with
+		| Some (k,answers,files) when k = key ->
+			let unchanged (file,time) = (try Extc.filetime file with _ -> 0.) = time in
+			if List.for_all unchanged files then List.assoc_opt name answers
+			else begin
+				report_answers <- None;
+				None
+			end
+		| _ ->
+			None
+
+	method store_report_answers key answers files =
+		report_answers <- Some (key,answers,files)
+
+	method drop_report_answers =
+		report_answers <- None
 	val mutable initialized = false
 
 	(* files *)
@@ -53,6 +76,7 @@ class context_cache (index : int) = object(self)
 
 	(* Forgets the modules, and keeps the parsed files. *)
 	method clear_modules =
+		report_answers <- None;
 		Hashtbl.clear modules;
 		Hashtbl.clear removed_files
 
@@ -192,6 +216,10 @@ class cache = object(self)
 		) contexts []
 
 	method taint_modules file_key reason =
+		Hashtbl.iter (fun _ cc -> cc#drop_report_answers) contexts;
+		self#taint_modules_of_file file_key reason
+
+	method private taint_modules_of_file file_key reason =
 		Hashtbl.iter (fun _ cc ->
 			Hashtbl.iter (fun _ m ->
 				if Path.UniqueKey.lazy_key m.m_extra.m_file = file_key then m.m_extra.m_cache_state <- MSBad (Tainted reason)
@@ -206,7 +234,7 @@ class cache = object(self)
 	method taint_modules_for_request file_key reason =
 		if request_states = [] then
 			self#iter_modules (fun m -> request_states <- (m,m.m_extra.m_cache_state) :: request_states);
-		self#taint_modules file_key reason
+		self#taint_modules_of_file file_key reason
 
 	method restore_request_taint =
 		List.iter (fun (m,state) -> m.m_extra.m_cache_state <- state) request_states;

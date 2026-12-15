@@ -388,27 +388,80 @@ let emit_diagnostics com =
 		api.send_result diagnostics;
 		raise Abort (* not reached because send_result always raises *))
 
-let emit_semantic_tokens tctx =
-	let tokens = SemanticTokens.collect tctx (DisplayPosition.display_position#get).pfile in
-	match tctx.Typecore.com.Common.json_out with
+(* The key under which what is told from the typed code of the display file is kept: the file and every text the
+   request came with. None when the text of the file did not come with the request: it is then read from the
+   standard input or from the disk, and nothing here tells that it is the same as last time. *)
+let report_answer_key (com : Common.context) =
+	let file_key = DisplayPosition.display_position#get_file_key in
+	if not (List.exists (fun (k,c) -> k = file_key && c <> None) com.file_contents) then None
+	else begin
+		let text (k,c) = Path.UniqueKey.to_string k ^ "\001" ^ (match c with Some s -> Digest.to_hex (Digest.string s) | None -> "") in
+		Some (Path.UniqueKey.to_string file_key ^ "\000" ^ String.concat "\000" (List.map text com.file_contents))
+	end
+
+let find_report_answer com name =
+	match com.Common.cache,report_answer_key com with
+	| Some cc,Some key -> cc#find_report_answer key name
+	| _ -> None
+
+(* Every file read to type the module, with its time: the module, and what it depends on, step by step. *)
+let report_answer_files m =
+	let seen = Hashtbl.create 0 in
+	let files = ref [] in
+	let rec loop m =
+		if not (Hashtbl.mem seen m.m_id) then begin
+			Hashtbl.add seen m.m_id ();
+			if m.m_extra.m_kind <> MFake then files := (Path.UniqueKey.lazy_path m.m_extra.m_file,m.m_extra.m_time) :: !files;
+			PMap.iter (fun _ m2 -> loop m2) m.m_extra.m_deps
+		end
+	in
+	loop m;
+	!files
+
+(* The semantic tokens and the inlay hints of a file are asked one after the other for the same text. Both are
+   told from the same typed code, so both are computed by the request that typed it and kept: the other request
+   is answered without typing anything, as long as no file that was read has changed. *)
+let emit_typed_code_report tctx name =
+	let com = tctx.Typecore.com in
+	let file = (DisplayPosition.display_position#get).pfile in
+	let tokens () = SemanticTokens.json_of_tokens (SemanticTokens.collect tctx file) in
+	let hints_and_module () =
+		let hints,display_module = InlayHints.collect tctx file in
+		InlayHints.json_of_hints tctx (hints,display_module),display_module
+	in
+	let json = match name with
+		| "semanticTokens" -> tokens ()
+		| _ -> fst (hints_and_module ())
+	in
+	begin match com.Common.cache,report_answer_key com with
+	| Some cc,Some key ->
+		begin try
+			let hints,display_module = hints_and_module () in
+			begin match display_module with
+			| Some m ->
+				let answers = if name = "semanticTokens" then [name,json;"inlayHints",hints] else [name,json;"semanticTokens",tokens ()] in
+				cc#store_report_answers key answers (report_answer_files m)
+			| None ->
+				()
+			end
+		with _ ->
+			(* What was asked is told all the same *)
+			()
+		end
+	| _ ->
+		()
+	end;
+	match com.Common.json_out with
 	| Some api ->
-		let json = SemanticTokens.json_of_tokens tokens in
 		DisplayPosition.display_position#reset;
 		api.send_result json;
 		raise Abort (* not reached because send_result always raises *)
 	| None ->
 		die "" __LOC__
 
-let emit_inlay_hints tctx =
-	let hints = InlayHints.collect tctx (DisplayPosition.display_position#get).pfile in
-	match tctx.Typecore.com.Common.json_out with
-	| Some api ->
-		let json = InlayHints.json_of_hints tctx hints in
-		DisplayPosition.display_position#reset;
-		api.send_result json;
-		raise Abort (* not reached because send_result always raises *)
-	| None ->
-		die "" __LOC__
+let emit_semantic_tokens tctx = emit_typed_code_report tctx "semanticTokens"
+
+let emit_inlay_hints tctx = emit_typed_code_report tctx "inlayHints"
 
 let emit_statistics tctx =
 	let stats = Statistics.collect_statistics tctx [SFFile (DisplayPosition.display_position#get).pfile] true in
