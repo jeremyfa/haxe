@@ -50,6 +50,7 @@ let parse_file cs com file p =
 	let is_display_file = DisplayPosition.display_position#is_in_file (com.file_keys#get ffile) in
 	match is_display_file, !current_stdin with
 	| true, Some stdin when (com.file_contents <> [] || Common.defined com Define.DisplayStdin) ->
+		cc#set_file_source fkey (Some stdin);
 		TypeloadParse.parse_file_from_string com file p stdin
 	| _ ->
 		let ftime = file_time ffile in
@@ -59,6 +60,7 @@ let parse_file cs com file p =
 				if cfile.c_time <> ftime then raise Not_found;
 				Parser.ParseSuccess((cfile.c_package,cfile.c_decls),false,cfile.c_pdi)
 			with Not_found ->
+				cc#set_file_source fkey (try List.assoc fkey com.file_contents with Not_found -> None);
 				let parse_result = TypeloadParse.parse_file com file p in
 				let info,is_unusual = match parse_result with
 					| ParseError(_,_,_) -> "not cached, has parse error",true
@@ -641,6 +643,7 @@ let check_module sctx ctx m p =
 				check_module_shadowing (get_changed_directories sctx mctx) m
 		in
 		let has_policy policy = List.mem policy m.m_extra.m_check_policy || match policy with
+			| NoCheckDependencies when CommonCache.keeps_dependents com -> true
 			| NoCheckShadowing | NoCheckFileTimeModification when !ServerConfig.do_not_check_modules && !Parser.display_mode <> DMNone -> true
 			| _ -> false
 		in
@@ -757,7 +760,14 @@ let add_modules sctx ctx m p =
 				) m.m_types;
 				TypeloadModule.ModuleLevel.add_module ctx m p;
 				PMap.iter (Hashtbl.replace com.resources) m.m_extra.m_binded_res;
-				PMap.iter (fun _ m2 -> add_modules (tabs ^ "  ") m0 m2) m.m_extra.m_deps
+				(* A module that keeps its place when a dependency changes must not bring the old
+				   version of that dependency back with it: the new one is typed when it is asked for *)
+				let keeps = CommonCache.keeps_dependents com || List.mem NoCheckDependencies m.m_extra.m_check_policy in
+				PMap.iter (fun _ m2 ->
+					match m2.m_extra.m_cache_state with
+					| MSBad _ when keeps -> ()
+					| _ -> add_modules (tabs ^ "  ") m0 m2
+				) m.m_extra.m_deps
 			)
 		end
 	in
@@ -808,8 +818,24 @@ let check_display_memory () =
 
 let display_memory_alarm = lazy (ignore(Gc.create_alarm check_display_memory))
 
+(* When what a module shows has changed, the modules that depend on it are typed again by the first request that
+   needs them, which then takes seconds. To spare that request, the server types them on its own once nothing was
+   asked of it for a few seconds, the way a request for the diagnostics of the changed file would.
+   It gives way as soon as a request comes in: from then on every module it asks for raises, so that the typing
+   falls through even where an exception is caught and taken for a module that could not be loaded, and nothing
+   of what it typed is kept. It starts over at the next quiet moment. `-D display-no-idle-refresh` turns it off. *)
+let input_pending : (unit -> bool) ref = ref (fun () -> false)
+let refreshing = ref false
+let refresh_interrupted = ref false
+let last_request = ref 0.
+exception Refresh_interrupted
+
 let type_module sctx (ctx:Typecore.typer) mpath p =
 	check_display_memory();
+	if !refreshing && (!refresh_interrupted || !input_pending()) then begin
+		refresh_interrupted := true;
+		raise Refresh_interrupted
+	end;
 	let t = Timer.timer ["server";"module cache"] in
 	let com = ctx.Typecore.com in
 	let cc = CommonCache.get_cache com in
@@ -926,9 +952,22 @@ let cache_context_with_errors sctx ctx =
 	end
 
 let after_compilation sctx ctx =
-	if not (has_error ctx) then
+	(* (with the check on: the errors that are not diagnostics of a file, which a client is not told) *)
+	if Common.raw_defined ctx.com "display-keep-dependents-check" || Common.raw_defined ctx.com "display_keep_dependents_check" then begin
+		let n = ref 0 in
+		List.iter (fun cm -> if cm.cm_severity = MessageSeverity.Error && !n < 5 then begin
+			incr n;
+			prerr_endline (Printf.sprintf "[check] error outside the diagnostics: %s (%s:%i)" cm.cm_message cm.cm_pos.pfile cm.cm_pos.pmin)
+		end) (List.rev ctx.messages)
+	end;
+	if !refreshing && !refresh_interrupted then
+		(* (given up: nothing of it is kept) *)
+		()
+	else if not (has_error ctx) then
 		maybe_cache_context sctx ctx.com
-	else if Common.defined ctx.com Define.ServerCacheOnError then
+	else if Common.defined ctx.com Define.ServerCacheOnError || CommonCache.keeps_dependents ctx.com then
+		(* (with dependents kept, what was typed again because a dependency changed has to stay typed while a file has
+		   an error, or every request types it all again until the error is gone) *)
 		cache_context_with_errors sctx ctx
 
 let mk_length_prefixed_communication allow_nonblock chin chout =
@@ -938,6 +977,7 @@ let mk_length_prefixed_communication allow_nonblock chin chout =
 
 	let bout = Buffer.create 0 in
 
+	if allow_nonblock then input_pending := (fun () -> try (match Unix.select [sin] [] [] 0. with [],_,_ -> false | _ -> true) with _ -> false);
 	let block () = Unix.clear_nonblock sin in
 	let unblock () = Unix.set_nonblock sin in
 
@@ -1064,6 +1104,8 @@ let enable_cache_mode sctx =
 	ServerCompilationContext.ensure_macro_setup sctx;
 	TypeloadParse.parse_hook := parse_file sctx.cs
 
+let heap_after_collection = ref 0
+
 let rec process sctx comm args =
 	let t0 = get_time() in
 	ServerMessage.arguments args;
@@ -1087,10 +1129,75 @@ let rec process sctx comm args =
 	} in
 	Lazy.force display_memory_alarm;
 	Globals.check_request_memory := check_display_memory;
+	(* A request that types many modules again leaves as much to collect, and the collector, which works as memory
+	   is asked for, lets the heap get to a few times what is alive before it is done with it: one such request
+	   after the other, the heap was seen past 6 GB for 1.5 GB alive. When the heap is 1.5 GB past what was left by
+	   the last complete collection, a complete one is done before the request starts. *)
+	if List.mem "--display" args then begin
+		let heap = heap_megabytes() in
+		if !heap_after_collection = 0 then heap_after_collection := heap
+		else if heap > !heap_after_collection + 1536 then begin
+			Gc.full_major();
+			heap_after_collection := heap_megabytes();
+			ServerMessage.message (Printf.sprintf "Collected before the request: the heap was %i MB, it is %i MB" heap !heap_after_collection)
+		end
+	end;
 	if List.mem "--display" args then display_memory_base := heap_megabytes();
-	Std.finally (fun () -> display_memory_base := (-1); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
+	CommonCache.cached_by_request := false;
+	Std.finally (fun () -> display_memory_base := (-1); TypeloadModule.restore_adopted (fun m -> match (sctx.cs#get_context m.m_extra.m_sign)#find_module_opt m.m_path with Some m2 -> m2 == m | None -> false); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
 	run_delays sctx;
-	ServerMessage.stats stats (get_time() -. t0)
+	ServerMessage.stats stats (get_time() -. t0);
+	if List.mem "display-keep-dependents-check" args then CommonCache.check_kept sctx.cs;
+	if List.mem "display-keep-dependents-log" args then prerr_endline (Printf.sprintf "[keep] %i tasks wait, heap %i MB" sctx.cs#count_tasks (heap_megabytes()));
+	if not !refreshing then begin
+		last_request := get_time();
+		if !CommonCache.refresh_wanted && (List.mem "display-no-idle-refresh" args || List.mem "display_no_idle_refresh" args) then CommonCache.refresh_wanted := false;
+		if !CommonCache.refresh_wanted then begin
+			CommonCache.refresh_wanted := false;
+			let rec strip = function
+				| "--display" :: _ :: l -> strip l
+				| a :: l -> a :: strip l
+				| [] -> []
+			in
+			(* (of one file, as a client asks them: asked of every file at once, an error anywhere counts as one that
+			   stopped the typing, and nothing is kept) *)
+			let json = Json.string_of_json (Json.JObject [
+				"jsonrpc",Json.JString "2.0";
+				"id",Json.JInt 0;
+				"method",Json.JString "display/diagnostics";
+				"params",Json.JObject ["fileContents",Json.JArray [Json.JObject ["file",Json.JString !CommonCache.refresh_file]]]
+			]) in
+			let args = strip args @ ["--display";json] in
+			let rec task () = (* (after every other task: the lowest number runs first, and one that waits by putting itself back would
+			   keep the others, the collection of memory among them, from ever running) *)
+			new CompilationCache.arbitrary_task ["refresh"] 200 (fun () ->
+				if !CommonCache.refresh_wanted then
+					(* (another change since: its own task is on its way) *)
+					()
+				else if get_time() -. !last_request < 3. then begin
+					Unix.sleepf 0.02;
+					sctx.cs#add_task (task())
+				end else begin
+					refreshing := true;
+					refresh_interrupted := false;
+					ServerMessage.message "Typing again, while nothing is asked, what a change made stale";
+					(try process sctx (Communication.create_pipe sctx (fun s -> ServerMessage.message ("(typing again) " ^ (if String.length s < 600 then s else String.sub s 0 600)))) args with e -> ServerMessage.message ("(typing again) stopped by " ^ Printexc.to_string e));
+					refreshing := false;
+					(* What was typed before is collected at once, unless something is asked already: done in slices
+					   between the requests, the heap was seen to grow by half as much again, the next typing coming
+					   before the memory of this one could be taken back. *)
+					if not !refresh_interrupted && not (!input_pending()) then Gc.full_major();
+					CommonCache.refresh_wanted := false;
+					if !refresh_interrupted then begin
+						ServerMessage.message "Given up: something is asked";
+						last_request := get_time();
+						sctx.cs#add_task (task())
+					end
+				end
+			) in
+			sctx.cs#add_task (task())
+		end
+	end
 
 (* The server main loop. Waits for the [accept] call to then process the sent compilation
    parameters through [process_params]. *)

@@ -6,6 +6,8 @@ let run_or_diagnose ctx f =
 	let com = ctx.com in
 	let handle_diagnostics ?(depth = 0) msg kind =
 		ctx.has_error <- true;
+		(* (told to who watches the server: the client only gets what is in the files it asked about) *)
+		List.iter (fun (s,p) -> ServerMessage.message (Printf.sprintf "Typing stopped: %s (%s:%i)" s p.pfile p.pmin)) (Globals.extract_located msg);
 		add_diagnostics_message ~depth com msg kind Error;
 		match com.report_mode with
 		| RMLegacyDiagnostics _ -> DisplayOutput.emit_legacy_diagnostics ctx.com
@@ -290,6 +292,18 @@ let do_type ctx tctx actx =
 	CommonCache.lock_signature com "after_init_macros";
 	com.callbacks#run com.callbacks#get_after_init_macros;
 	run_or_diagnose ctx (fun () ->
+		(* A file that comes with a text other than the one the cache typed it from is typed again, whether or not
+		   the client said the file changed: a request on another file may have typed it from the disk since. *)
+		begin match com.cache with
+		| Some cc ->
+			List.iter (fun (key,contents) -> match contents with
+				| Some s when cc#file_source_differs key s ->
+					cs#taint_modules key "other contents";
+					cs#remove_files key
+				| _ -> ()
+			) com.file_contents
+		| None -> ()
+		end;
 		if com.display.dms_kind <> DMNone then DisplayTexpr.check_display_file tctx cs;
 		(* What the cache holds of the file was typed for a compilation, with its constants inlined: the file is typed
 		   again the way it is after a change, so that the same text always gets the same answer. The cache is given
@@ -321,6 +335,8 @@ let do_type ctx tctx actx =
 		end;
 		Finalization.finalize tctx;
 	);
+	Hashtbl.reset CommonCache.taken_imprints;
+	if com.display.dms_full_typing && com.display.dms_populate_cache then CommonCache.take_imprints com;
 	com.stage <- CTypingDone;
 	(* If we are trying to find references, let's syntax-explore everything we know to check for the
 		identifier we are interested in. We then type only those modules that contain the identifier. *)

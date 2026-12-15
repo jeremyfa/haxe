@@ -58,6 +58,21 @@ class context_cache (index : int) = object(self)
 	method find_file key =
 		Hashtbl.find files key
 
+	(* The text a file was last parsed from, when it came with a request and not from the disk. A request that
+	   comes with another text of the file finds here that what the cache holds of it is of another text. *)
+	val file_sources : (Path.UniqueKey.t,Digest.t) Hashtbl.t = Hashtbl.create 0
+
+	method set_file_source key (text : string option) =
+		match text with
+		| Some s -> Hashtbl.replace file_sources key (Digest.string s)
+		| None -> Hashtbl.remove file_sources key
+
+	method file_source_differs key (text : string) =
+		let d = Digest.string text in
+		match Hashtbl.find_opt file_sources key with
+		| Some d2 -> d2 <> d
+		| None -> (try Digest.file (Path.UniqueKey.to_string key) <> d with _ -> true)
+
 	method cache_file key path time data pdi =
 		Hashtbl.replace files key { c_file_path = path; c_time = time; c_package = fst data; c_decls = snd data; c_module_name = None; c_pdi = pdi }
 
@@ -88,6 +103,15 @@ class context_cache (index : int) = object(self)
 
 	method cache_module path value =
 		Hashtbl.replace modules path value
+
+	(* What each module showed to the others when it entered the cache (CommonCache.module_imprint): Some None for
+	   a module that always counts as changed. Gives back what was there. *)
+	val module_imprints : (path,Digest.t option) Hashtbl.t = Hashtbl.create 0
+
+	method set_module_imprint path (imprint : Digest.t option) =
+		let before = Hashtbl.find_opt module_imprints path in
+		Hashtbl.replace module_imprints path imprint;
+		before
 
 	(* initialization *)
 
@@ -292,6 +316,9 @@ class cache = object(self)
 
 	method add_task (task : server_task) : unit =
 		tasks <- PriorityQueue.insert tasks task#get_priority task
+
+	method count_tasks =
+		PriorityQueue.fold tasks (fun n _ _ -> n + 1) 0
 
 	method has_task =
 		not (PriorityQueue.is_empty tasks)
