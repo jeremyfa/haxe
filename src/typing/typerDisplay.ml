@@ -500,6 +500,18 @@ and display_expr ctx e_ast e dk mode with_type p =
 		in
 		begin match fst e_ast,e.eexpr with
 			| EField(e1,s,_),TField(e2,_) ->
+				(* A field an abstract forwards is reached through a cast of the abstract to its underlying type
+				   (Fields.type_field_by_forward_member): the fields to tell are those of the abstract. That happens
+				   when the dot is not marked in the syntax, as in a file the cache already parsed (DisplayTexpr). *)
+				let e2 = match e2.eexpr,fst e1 with
+					| _,(ECast _ | ECheckType _) -> e2
+					| TCast(e3,None),_ ->
+						begin match follow_without_type e3.etype with
+						| TAbstract(a,_) when Meta.has Meta.Forward a.a_meta -> e3
+						| _ -> e2
+						end
+					| _ -> e2
+				in
 				display_fields e1 e2 (Some s)
 			| EObjectDecl [(name,pn,_),(EConst (Ident "null"),pe)],_ when pe.pmin = -1 ->
 				(* This is what the parser emits for #8651. Bit of a dodgy heuristic but should be fine. *)
