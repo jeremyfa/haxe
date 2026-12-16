@@ -284,3 +284,305 @@ let display_memory com =
 	) modules);
 	if !mcount > 0 then print ("*** " ^ string_of_int !mcount ^ " modules have leaks !");
 	print "Cache dump complete"
+(* A memory breakdown that does not need Objsize (whose C part does not work with OCaml 5). Every block is counted
+   once: modules are walked in dependency order, each one stopping at the types of the other modules, so a module
+   counts what only it reaches first. Then the parsed files, then the other caches. *)
+module Seen = struct
+	type t = { mutable keys : (int, Bigarray.int_elt, Bigarray.c_layout) Bigarray.Array1.t; mutable count : int }
+	let create () = let k = Bigarray.Array1.create Bigarray.int Bigarray.c_layout (1 lsl 20) in Bigarray.Array1.fill k 0; { keys = k; count = 0 }
+	let rec add t a =
+		let cap = Bigarray.Array1.dim t.keys in
+		if t.count * 2 >= cap then begin
+			let old = t.keys in
+			let k = Bigarray.Array1.create Bigarray.int Bigarray.c_layout (cap * 2) in
+			Bigarray.Array1.fill k 0; t.keys <- k; t.count <- 0;
+			for i = 0 to cap - 1 do let x = Bigarray.Array1.unsafe_get old i in if x <> 0 then ignore (add t x) done
+		end;
+		let cap = Bigarray.Array1.dim t.keys in
+		let rec probe i =
+			let x = Bigarray.Array1.unsafe_get t.keys i in
+			if x = 0 then (Bigarray.Array1.unsafe_set t.keys i a; t.count <- t.count + 1; true)
+			else if x = a then false
+			else probe ((i + 1) land (cap - 1))
+		in
+		probe ((a * 0x9E3779B1) land (cap - 1))
+	let mem t a =
+		let cap = Bigarray.Array1.dim t.keys in
+		let rec probe i =
+			let x = Bigarray.Array1.unsafe_get t.keys i in
+			if x = 0 then false else if x = a then true else probe ((i + 1) land (cap - 1))
+		in
+		probe ((a * 0x9E3779B1) land (cap - 1))
+end
+
+(* (the address of a block, as an int: no allocation in between, and nothing moves without a compaction) *)
+let addr_of (v : Obj.t) : int = ((Obj.magic v : int) lsr 1) + 1
+
+let walk seen (boundary : (int,int) Hashtbl.t) (owner : int) (root : Obj.t) =
+	let words = ref 0 in
+	let stack = ref [root] in
+	while !stack <> [] do
+		let v = List.hd !stack in
+		stack := List.tl !stack;
+		if Obj.is_block v then begin
+			let a = addr_of v in
+			let foreign = match Hashtbl.find_opt boundary a with Some o -> o <> owner | None -> false in
+			if not foreign && not (Seen.mem seen a) then begin
+				ignore (Seen.add seen a);
+				let tag = Obj.tag v in
+				let size = Obj.size v in
+				words := !words + size + 1;
+				if tag = Obj.closure_tag then begin
+					let info = Obj.raw_field v 1 in
+					let start = Nativeint.to_int (Nativeint.shift_right_logical (Nativeint.shift_left info 8) 9) in
+					for i = start to size - 1 do stack := Obj.field v i :: !stack done
+				end else if tag < Obj.no_scan_tag && tag <> Obj.infix_tag && tag <> Obj.cont_tag then
+					for i = 0 to size - 1 do stack := Obj.field v i :: !stack done
+			end
+		end
+	done;
+	!words * (Sys.word_size / 8)
+
+let explain_target = ref ""
+let explain_out = ref []
+
+let copy_seen (t : Seen.t) =
+	let k = Bigarray.Array1.create Bigarray.int Bigarray.c_layout (Bigarray.Array1.dim t.Seen.keys) in
+	Bigarray.Array1.blit t.Seen.keys k; { Seen.keys = k; count = t.Seen.count }
+
+let describe (v : Obj.t) =
+	if not (Obj.is_block v) then "int" else begin
+		let tag = Obj.tag v in
+		let b = Buffer.create 80 in
+		Buffer.add_string b (Printf.sprintf "tag %d size %d" tag (Obj.size v));
+		if tag < Obj.no_scan_tag && tag <> Obj.closure_tag && tag <> Obj.infix_tag then
+			for i = 0 to min 12 (Obj.size v - 1) do
+				let f = Obj.field v i in
+				if Obj.is_block f && Obj.tag f = Obj.string_tag then
+					Buffer.add_string b (Printf.sprintf " [%d]=%S" i (let s : string = Obj.obj f in if String.length s > 60 then String.sub s 0 60 else s))
+			done;
+		Buffer.contents b
+	end
+
+(* goes down the heaviest child, level by level: what a module reaches first that weighs *)
+let explain seen boundary owner root =
+	let cur = ref root in
+	for depth = 0 to 40 do
+		let v = !cur in
+		if Obj.is_block v && Obj.tag v < Obj.no_scan_tag && Obj.tag v <> Obj.infix_tag then begin
+			let start = if Obj.tag v = Obj.closure_tag then Nativeint.to_int (Nativeint.shift_right_logical (Nativeint.shift_left (Obj.raw_field v 1) 8) 9) else 0 in
+			let s = copy_seen seen in
+			ignore (Seen.add s (addr_of v));
+			let best = ref (-1) and best_size = ref 0 and sizes = ref [] in
+			for i = start to Obj.size v - 1 do
+				let sz = walk s boundary owner (Obj.field v i) in
+				if sz > 0 then sizes := (i,sz) :: !sizes;
+				if sz > !best_size then (best := i; best_size := sz)
+			done;
+			explain_out := jobject [
+				"depth",jint depth;
+				"node",jstring (describe v);
+				"children",jstring (String.concat " " (List.rev_map (fun (i,sz) -> Printf.sprintf "%d:%dK" i (sz/1024)) !sizes));
+			] :: !explain_out;
+			if !best >= 0 && !best_size > 1024*1024 then begin
+				ignore (Seen.add seen (addr_of v));
+				cur := Obj.field v !best
+			end else cur := Obj.repr 0
+		end
+	done
+
+let get_breakdown_json (cs : CompilationCache.t) =
+	Gc.full_major ();
+	let seen = Seen.create () in
+	let boundary = Hashtbl.create 0 in
+	let mark o v = Hashtbl.replace boundary (addr_of (Obj.repr v)) o in
+	let contexts = cs#get_contexts in
+	List.iter (fun cc ->
+		Hashtbl.iter (fun _ m ->
+			mark m.m_id m;
+			List.iter (fun t -> match t with
+				| TClassDecl c ->
+					mark m.m_id c;
+					List.iter (fun f -> mark m.m_id f; List.iter (mark m.m_id) f.cf_overloads) (c.cl_ordered_statics @ c.cl_ordered_fields);
+					(match c.cl_constructor with Some f -> mark m.m_id f; List.iter (mark m.m_id) f.cf_overloads | None -> ())
+				| TEnumDecl e ->
+					mark m.m_id e;
+					PMap.iter (fun _ ef -> mark m.m_id ef) e.e_constrs
+				| TTypeDecl t -> mark m.m_id t
+				| TAbstractDecl a -> mark m.m_id a
+			) m.m_types
+		) cc#get_modules
+	) contexts;
+	let entries = ref [] in
+	let add kind ctx name size = entries := jobject ["kind",jstring kind;"context",jint ctx;"name",jstring name;"size",jint size] :: !entries in
+	List.iter (fun cc ->
+		let done_ = Hashtbl.create 0 in
+		let rec visit m =
+			if not (Hashtbl.mem done_ m.m_id) then begin
+				Hashtbl.add done_ m.m_id ();
+				PMap.iter (fun _ d -> visit d) m.m_extra.m_deps;
+				if s_type_path m.m_path = !explain_target && cc#get_index = 0 then explain seen boundary m.m_id (Obj.repr m)
+				else add "module" cc#get_index (s_type_path m.m_path) (walk seen boundary m.m_id (Obj.repr m))
+			end
+		in
+		Hashtbl.iter (fun _ m -> visit m) cc#get_modules
+	) contexts;
+	List.iter (fun cc ->
+		Hashtbl.iter (fun _ (f : CompilationCache.cached_file) ->
+			add "parsed" cc#get_index f.c_file_path (walk seen boundary (-1) (Obj.repr f))
+		) cc#get_files;
+		add "other" cc#get_index "module imprints" (walk seen boundary (-1) (Obj.repr cc#get_module_imprints));
+		add "other" cc#get_index "context cache tables" (walk seen boundary (-1) (Obj.repr cc))
+	) contexts;
+	let other name v = add "other" (-1) name (walk seen boundary (-1) (Obj.repr v)) in
+	other "kept types (keep dependents)" TypeloadModule.kept_types;
+	other "typed afresh (keep dependents)" TypeloadModule.typed_afresh_done;
+	other "adopted for request (keep dependents)" TypeloadModule.adopted_for_request;
+	other "imprint texts (keep dependents)" CommonCache.imprint_texts;
+	other "taken imprints (keep dependents)" CommonCache.taken_imprints;
+	other "typed afresh table (keep dependents)" CommonCache.typed_afresh;
+	other "changed modules (keep dependents)" CommonCache.changed_modules;
+	other "macro interpreter" MacroContext.macro_interp_cache;
+	other "macro stdlib" EvalContext.GlobalState.stdlib;
+	other "macro macro_lib" EvalContext.GlobalState.macro_lib;
+	other "last completion result" DisplayException.last_completion_result;
+	other "lexer file cache" Lexer.all_files;
+	other "rest of the compilation cache" cs;
+	let st = Gc.quick_stat () in
+	jobject [
+		"heapBytes",jint (st.Gc.heap_words * (Sys.word_size / 8));
+		"liveBytes",jint ((Gc.stat ()).Gc.live_words * (Sys.word_size / 8));
+		"entries",jarray !entries;
+		"explain",jarray (List.rev !explain_out);
+	]
+
+(* What the data of the modules is made of: each module is walked part by part, in a fixed order (docs, then meta,
+   then positions, types, expressions...), so what two parts share is counted in the first one. *)
+let get_categories_json (cs : CompilationCache.t) =
+	Gc.full_major ();
+	let seen = Seen.create () in
+	let boundary = Hashtbl.create 0 in
+	let mark o v = Hashtbl.replace boundary (addr_of (Obj.repr v)) o in
+	let contexts = cs#get_contexts in
+	let class_fields c = (match c.cl_constructor with Some f -> [f] | None -> []) @ c.cl_ordered_statics @ c.cl_ordered_fields in
+	let class_fields c = List.concat_map (fun f -> f :: f.cf_overloads) (class_fields c) in
+	List.iter (fun cc ->
+		Hashtbl.iter (fun _ m ->
+			mark m.m_id m;
+			List.iter (fun t -> match t with
+				| TClassDecl c -> mark m.m_id c; List.iter (mark m.m_id) (class_fields c)
+				| TEnumDecl e -> mark m.m_id e; PMap.iter (fun _ ef -> mark m.m_id ef) e.e_constrs
+				| TTypeDecl t -> mark m.m_id t
+				| TAbstractDecl a -> mark m.m_id a
+			) m.m_types
+		) cc#get_modules
+	) contexts;
+	let totals = Hashtbl.create 0 in
+	let order = ref [] in
+	let count = Hashtbl.create 0 in
+	let add cat n = (match Hashtbl.find_opt totals cat with Some x -> Hashtbl.replace totals cat (x + n) | None -> order := cat :: !order; Hashtbl.replace totals cat n) in
+	let incr_count cat n = Hashtbl.replace count cat (n + (try Hashtbl.find count cat with Not_found -> 0)) in
+	let biggest = ref None and biggest_size = ref 0 in
+	List.iter (fun cc ->
+		let done_ = Hashtbl.create 0 in
+		let rec visit m =
+			if not (Hashtbl.mem done_ m.m_id) then begin
+				Hashtbl.add done_ m.m_id ();
+				PMap.iter (fun _ d -> visit d) m.m_extra.m_deps;
+				let w cat v = add cat (walk seen boundary (-2) (Obj.repr v)) in
+				let types = m.m_types in
+				let each f = List.iter f types in
+				let fields f = each (function TClassDecl c -> List.iter f (class_fields c) | _ -> ()) in
+				let efields f = each (function TEnumDecl e -> PMap.iter (fun _ ef -> f ef) e.e_constrs | _ -> ()) in
+				(* 1. documentation *)
+				each (function
+					| TClassDecl c -> w "doc" c.cl_doc
+					| TEnumDecl e -> w "doc" e.e_doc
+					| TTypeDecl t -> w "doc" t.t_doc
+					| TAbstractDecl a -> w "doc" a.a_doc);
+				fields (fun f -> if f.cf_doc <> None then incr_count "fields with a doc" 1; incr_count "fields" 1; w "doc" f.cf_doc);
+				efields (fun ef -> w "doc" ef.ef_doc);
+				(* 2. metadata *)
+				each (function
+					| TClassDecl c -> w "meta" c.cl_meta
+					| TEnumDecl e -> w "meta" e.e_meta
+					| TTypeDecl t -> w "meta" t.t_meta
+					| TAbstractDecl a -> w "meta" a.a_meta);
+				fields (fun f -> w "meta" f.cf_meta);
+				efields (fun ef -> w "meta" ef.ef_meta);
+				(* 3. display information (inline calls, type hints, import positions) *)
+				w "display info" m.m_extra.m_display;
+				(* 4. declaration types *)
+				fields (fun f ->
+					let cat = match f.cf_type with
+						| TLazy r -> (match !r with LAvailable _ -> "field types (lazy, resolved)" | LProcessing _ -> "field types (lazy, processing)" | LWait _ -> "field types (lazy, waiting)")
+						| TFun _ -> "field types (function)"
+						| _ -> "field types (other)"
+					in
+					incr_count cat 1;
+					let before = (try Hashtbl.find totals cat with Not_found -> 0) in
+					w cat f.cf_type;
+					let sz = (try Hashtbl.find totals cat with Not_found -> 0) - before in
+					if sz > !biggest_size then (biggest_size := sz; biggest := Some (Obj.repr f.cf_type, m.m_id, s_type_path m.m_path ^ "." ^ f.cf_name));
+					w "field types (params)" f.cf_params);
+				efields (fun ef -> w "field types" ef.ef_type);
+				each (function
+					| TTypeDecl t -> w "field types" t.t_type
+					| TAbstractDecl a -> w "field types" a.a_this; w "field types" a.a_from; w "field types" a.a_to
+					| _ -> ());
+				(* 5. typed expressions: their positions first, then the rest *)
+				let rec positions e = incr_count "texpr nodes" 1; w "positions in typed exprs" e.epos; Texpr.iter positions e in
+				fields (fun f -> Option.may positions f.cf_expr);
+				each (function TClassDecl c -> Option.may positions c.cl_init | _ -> ());
+				fields (fun f -> w "typed exprs" f.cf_expr);
+				each (function TClassDecl c -> w "typed exprs" c.cl_init | _ -> ());
+				fields (fun f -> if f.cf_expr_unoptimized <> None then incr_count "unoptimized exprs" 1; w (match f.cf_kind with Method MethInline | Var { v_read = AccInline } -> "unoptimized exprs (inline fields)" | _ -> "unoptimized exprs (other fields)") f.cf_expr_unoptimized);
+				(* 6. restore and build closures *)
+				each (function
+					| TClassDecl c -> w "restore closures" c.cl_restore; w "restore closures" c.cl_build
+					| TEnumDecl e -> w "restore closures" e.e_restore
+					| TTypeDecl t -> w "restore closures" t.t_restore
+					| TAbstractDecl a -> w "restore closures" a.a_restore);
+				(* 7. everything else: field and type records, field maps, module extra *)
+				fields (fun f -> add "field records and positions" (walk seen boundary m.m_id (Obj.repr f)));
+				add "rest of the module (type records, field maps, module extra)" (walk seen boundary m.m_id (Obj.repr m))
+			end
+		in
+		Hashtbl.iter (fun _ m -> visit m) cc#get_modules
+	) contexts;
+	(* parsed files *)
+	List.iter (fun cc ->
+		Hashtbl.iter (fun _ (f : CompilationCache.cached_file) ->
+			let w cat v = add ("parsed: " ^ cat) (walk seen boundary (-1) (Obj.repr v)) in
+			List.iter (fun (td,_) ->
+				let cff l = List.iter (fun (cf : Ast.class_field) -> w "doc" cf.cff_doc) l; List.iter (fun (cf : Ast.class_field) -> w "meta" cf.cff_meta) l in
+				match td with
+				| Ast.EClass d -> w "doc" d.d_doc; w "meta" d.d_meta; cff d.d_data
+				| Ast.EAbstract d -> w "doc" d.d_doc; w "meta" d.d_meta; cff d.d_data
+				| Ast.EEnum d -> w "doc" d.d_doc; w "meta" d.d_meta; List.iter (fun (ec : Ast.enum_constructor) -> w "doc" ec.ec_doc; w "meta" ec.ec_meta) d.d_data
+				| Ast.ETypedef d -> w "doc" d.d_doc; w "meta" d.d_meta
+				| Ast.EStatic d -> w "doc" d.d_doc; w "meta" d.d_meta
+				| _ -> ()
+			) f.c_decls;
+			List.iter (fun (td,_) ->
+				let bodies l = List.iter (fun (cf : Ast.class_field) -> match cf.cff_kind with
+					| Ast.FFun fn -> w "function bodies" fn.f_expr
+					| Ast.FVar (_,e) | Ast.FProp (_,_,_,e) -> w "variable initial values" e) l in
+				match td with
+				| Ast.EClass d -> bodies d.d_data
+				| Ast.EAbstract d -> bodies d.d_data
+				| _ -> ()
+			) f.c_decls;
+			w "declarations (signatures, types, positions)" f.c_decls;
+			w "rest" f
+		) cc#get_files
+	) contexts;
+	jobject [
+		"categories",jarray (List.rev_map (fun c -> jobject ["name",jstring c;"size",jint (Hashtbl.find totals c)]) !order);
+		"counts",jobject (Hashtbl.fold (fun k v acc -> (k,jint v) :: acc) count []);
+		"liveBytes",jint ((Gc.stat ()).Gc.live_words * (Sys.word_size / 8));
+		"biggest",(match !biggest with Some (_,_,n) -> jstring (n ^ " " ^ string_of_int !biggest_size) | None -> jnull);
+		"explain",(match !biggest with
+			| Some (v,owner,_) -> explain_out := []; explain (Seen.create ()) boundary owner v; jarray (List.rev !explain_out)
+			| None -> jnull);
+	]

@@ -178,6 +178,8 @@ class context_cache (index : int) = object(self)
 	   a module that always counts as changed. Gives back what was there. *)
 	val module_imprints : (path,Digest.t option) Hashtbl.t = Hashtbl.create 0
 
+	method get_module_imprints = module_imprints
+
 	method set_module_imprint path (imprint : Digest.t option) =
 		let before = Hashtbl.find_opt module_imprints path in
 		Hashtbl.replace module_imprints path imprint;

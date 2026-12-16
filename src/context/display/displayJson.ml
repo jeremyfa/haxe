@@ -458,6 +458,14 @@ let handler =
 			let j = Memory.get_memory_json hctx.display#get_cs MCache in
 			hctx.send_result j
 		);
+		"server/memory/breakdown",(fun hctx ->
+			Memory.explain_target := (try hctx.jsonrpc#get_string_param "explain" with _ -> "");
+			Memory.explain_out := [];
+			hctx.send_result (Memory.get_breakdown_json hctx.display#get_cs)
+		);
+		"server/memory/categories",(fun hctx ->
+			hctx.send_result (Memory.get_categories_json hctx.display#get_cs)
+		);
 		"server/memory/context",(fun hctx ->
 			let sign = Digest.from_hex (hctx.jsonrpc#get_string_param "signature") in
 			let j = Memory.get_memory_json hctx.display#get_cs (MContext sign) in
