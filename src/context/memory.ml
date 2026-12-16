@@ -316,6 +316,10 @@ module Seen = struct
 end
 
 (* (the address of a block, as an int: no allocation in between, and nothing moves without a compaction) *)
+(* Obj.cont_tag of OCaml 5 (continuations, which are not to be walked). Written as a number to build with OCaml
+   4.14 too, which has no such tag: no block has it there. *)
+let cont_tag = 245
+
 let addr_of (v : Obj.t) : int = ((Obj.magic v : int) lsr 1) + 1
 
 let walk seen (boundary : (int,int) Hashtbl.t) (owner : int) (root : Obj.t) =
@@ -336,7 +340,7 @@ let walk seen (boundary : (int,int) Hashtbl.t) (owner : int) (root : Obj.t) =
 					let info = Obj.raw_field v 1 in
 					let start = Nativeint.to_int (Nativeint.shift_right_logical (Nativeint.shift_left info 8) 9) in
 					for i = start to size - 1 do stack := Obj.field v i :: !stack done
-				end else if tag < Obj.no_scan_tag && tag <> Obj.infix_tag && tag <> Obj.cont_tag then
+				end else if tag < Obj.no_scan_tag && tag <> Obj.infix_tag && tag <> cont_tag then
 					for i = 0 to size - 1 do stack := Obj.field v i :: !stack done
 			end
 		end
