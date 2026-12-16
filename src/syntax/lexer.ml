@@ -56,8 +56,10 @@ type lexer_file = {
 	lfile : string;
 	mutable lline : int;
 	mutable lmaxline : int;
+	(* Lines seen since the last flush, newest first. *)
 	mutable llines : (int * int) list;
-	mutable lalines : (int * int) array;
+	(* Flushed lines as flat pairs: start position, then line number. *)
+	mutable lalines : int array;
 	mutable llast : int;
 	mutable llastindex : int;
 }
@@ -67,8 +69,8 @@ let make_file file =
 		lfile = file;
 		lline = 1;
 		lmaxline = 1;
-		llines = [0,1];
-		lalines = [|0,1|];
+		llines = [];
+		lalines = [|0;1|];
 		llast = max_int;
 		llastindex = 0;
 	}
@@ -83,7 +85,7 @@ let copy_file source dest =
 
 let print_file file =
 	let sllines = String.concat ";" (List.map (fun (i1,i2) -> Printf.sprintf "(%i,%i)" i1 i2) file.llines) in
-	let slalines = String.concat ";" (Array.to_list (Array.map (fun (i1,i2) -> Printf.sprintf "(%i,%i)" i1 i2) file.lalines)) in
+	let slalines = String.concat ";" (List.init (Array.length file.lalines / 2) (fun i -> Printf.sprintf "(%i,%i)" file.lalines.(i * 2) file.lalines.(i * 2 + 1))) in
 	Printf.sprintf "lfile: %s\nlline: %i\nlmaxline: %i\nllines: [%s]\nlalines: [%s]\nllast: %i\nllastindex: %i" file.lfile file.lline file.lmaxline sllines slalines file.llast file.llastindex
 
 let cur = ref (make_file "")
@@ -182,32 +184,47 @@ let newline lexbuf =
 	cur.lline <- cur.lline + 1;
 	cur.llines <- (lexeme_end lexbuf,cur.lline) :: cur.llines
 
-let find_line p f =
-	(* rebuild cache if we have a new line *)
-	if f.lmaxline <> f.lline then begin
+(* Move the lines seen since the last flush into the flat array. A new array is made each
+   time, so a copy made by copy_file never sees it change. *)
+let flush_lines f =
+	if f.llines <> [] then begin
+		let pending = List.rev f.llines in
+		let n = Array.length f.lalines in
+		let a = Array.make (n + 2 * List.length pending) 0 in
+		Array.blit f.lalines 0 a 0 n;
+		List.iteri (fun i (lp,line) ->
+			Array.unsafe_set a (n + i * 2) lp;
+			Array.unsafe_set a (n + i * 2 + 1) line
+		) pending;
+		f.lalines <- a;
+		f.llines <- [];
 		f.lmaxline <- f.lline;
-		f.lalines <- Array.of_list (List.rev f.llines);
 		f.llast <- max_int;
 		f.llastindex <- 0;
-	end;
+	end
+
+let find_line p f =
+	flush_lines f;
+	let a = f.lalines in
+	let count = Array.length a / 2 in
 	let rec loop min max =
 		let med = (min + max) lsr 1 in
-		let lp, line = Array.unsafe_get f.lalines med in
+		let lp = Array.unsafe_get a (med * 2) in
 		if med = min then begin
 			f.llast <- p;
 			f.llastindex <- med;
-			line, p - lp
+			Array.unsafe_get a (med * 2 + 1), p - lp
 		end else if lp > p then
 			loop min med
 		else
 			loop med max
 	in
 	if p >= f.llast then begin
-		let lp, line = Array.unsafe_get f.lalines f.llastindex in
-		let lp2 = if f.llastindex = Array.length f.lalines - 1 then max_int else fst(Array.unsafe_get f.lalines (f.llastindex + 1)) in
-		if p >= lp && p < lp2 then line, p - lp else loop 0 (Array.length f.lalines)
+		let lp = Array.unsafe_get a (f.llastindex * 2) in
+		let lp2 = if f.llastindex = count - 1 then max_int else Array.unsafe_get a ((f.llastindex + 1) * 2) in
+		if p >= lp && p < lp2 then Array.unsafe_get a (f.llastindex * 2 + 1), p - lp else loop 0 count
 	end else
-		loop 0 (Array.length f.lalines)
+		loop 0 count
 
 (* resolve a position within a non-haxe file by counting newlines *)
 let resolve_pos file =
@@ -245,6 +262,7 @@ let resolve_pos file =
 		loop 0
 	with End_of_file ->
 		close_in ch;
+		flush_lines f;
 		f
 
 let find_file file =

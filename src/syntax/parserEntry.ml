@@ -372,6 +372,7 @@ let parse entry ctx code file =
 				error (Unexpected tok) p (* This isn't *)
 		end;
 		let was_display_file = !in_display_file in
+		Lexer.flush_lines !Lexer.cur;
 		restore();
 		Lexer.restore old;
 		let pdi = {pd_errors = List.rev !syntax_errors;pd_dead_blocks = dbc#get_dead_blocks;pd_conditions = conds#get_conditions} in
