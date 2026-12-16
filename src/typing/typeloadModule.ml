@@ -37,12 +37,18 @@ let get_policy g mpath =
 (* When a module is typed again and the modules that depend on it are kept, they still point to the
    classes it had. The types of a module are remembered by path, and the module typed again fills the objects that
    exist instead of making new ones, so what points to them sees the new version. *)
-let kept_types : (string * path, Obj.t) Hashtbl.t = Hashtbl.create 0
+
+(* What each kept object is. An object is only filled from one of the same kind: that the two have as many fields
+   says nothing (a class and an abstract are one field apart), and filling one from the other would leave an object
+   that is not what its type says. *)
+type kept_kind = Kept_class | Kept_enum | Kept_typedef | Kept_abstract
+
+let kept_types : (string * path, kept_kind * Obj.t) Hashtbl.t = Hashtbl.create 0
 
 (* The modules that were given new types by the request being handled. From the next request on they are filled in
    place like any other: the modules typed with them point to these new types, whether or not the module itself
    reached the cache (one with an error does not). *)
-let typed_afresh_done : (string * path) list ref = ref []
+let typed_afresh_done : ((string * path) * (string * path) * (kept_kind * Obj.t)) list ref = ref []
 
 let adopted_for_request : (Obj.t * Obj.t * module_def) list ref = ref []
 
@@ -57,22 +63,30 @@ let restore_adopted cached =
 	) !adopted_for_request;
 	adopted_for_request := [];
 	(* (a request that was stopped before it kept anything leaves these modules to be given new types again) *)
-	if !CommonCache.cached_by_request then List.iter (Hashtbl.remove CommonCache.typed_afresh) !typed_afresh_done;
+	if !CommonCache.cached_by_request then List.iter (fun (mkey,key,kept) ->
+		Hashtbl.remove CommonCache.typed_afresh mkey;
+		Hashtbl.replace kept_types key kept
+	) !typed_afresh_done;
 	typed_afresh_done := []
 
-let adopt (ctx : Typecore.typer) m (path : path) (fresh : 'a) : 'a =
+let is_kept_object key (o : Obj.t) =
+	match Hashtbl.find_opt kept_types key with
+	| Some (_,o2) -> o2 == o
+	| None -> false
+
+let adopt (ctx : Typecore.typer) m (path : path) (kind : kept_kind) (fresh : 'a) : 'a =
 	if not (CommonCache.keeps_dependents ctx.com || List.mem NoCheckDependencies m.m_extra.m_check_policy) then fresh
 	else begin
 		let key = (m.m_extra.m_sign,path) in
 		let r = Obj.repr fresh in
 		match Hashtbl.find_opt kept_types key with
-		| Some _ when Hashtbl.mem CommonCache.typed_afresh (m.m_extra.m_sign,m.m_path) ->
-			if ctx.com.display.dms_full_typing && ctx.com.display.dms_populate_cache then begin
-				Hashtbl.replace kept_types key r;
-				typed_afresh_done := (m.m_extra.m_sign,m.m_path) :: !typed_afresh_done
-			end;
+		| Some _ when Hashtbl.mem CommonCache.typed_afresh (m.m_extra.m_sign,m.m_path) && not (CommonCache.reads_stale ctx.com) ->
+			(* (the new type is the one to fill from the next request on, if this one gets to keep what it typed: one
+			   that is given up leaves the cache, and what points to the type that was there, as they were) *)
+			if ctx.com.display.dms_full_typing && ctx.com.display.dms_populate_cache then
+				typed_afresh_done := ((m.m_extra.m_sign,m.m_path),key,(kind,r)) :: !typed_afresh_done;
 			fresh
-		| Some old when old != r && Obj.tag old = Obj.tag r && Obj.size old = Obj.size r ->
+		| Some (old_kind,old) when old_kind = kind && old != r && Obj.tag old = Obj.tag r && Obj.size old = Obj.size r ->
 			(* A request that leaves nothing in the cache (a hover, a completion, the tokens of a file) types the
 			   file the same way, so that what it types is the type the kept modules know, and what the type was is
 			   given back once the request is over. *)
@@ -82,10 +96,11 @@ let adopt (ctx : Typecore.typer) m (path : path) (fresh : 'a) : 'a =
 		| Some _ ->
 			(* (a type that is not what it was: a class that became an enum. What points to the old one is typed
 			   again, its imprint changed, and the new one is the one to fill from now on) *)
-			if ctx.com.display.dms_full_typing && ctx.com.display.dms_populate_cache then Hashtbl.replace kept_types key r;
+			CommonCache.stale_unsafe := true;
+			if ctx.com.display.dms_full_typing && ctx.com.display.dms_populate_cache then Hashtbl.replace kept_types key (kind,r);
 			fresh
 		| None ->
-			Hashtbl.replace kept_types key r;
+			Hashtbl.replace kept_types key (kind,r);
 			fresh
 	end
 
@@ -160,7 +175,7 @@ module ModuleLevel = struct
 				has_declaration := true;
 				let priv = List.mem HPrivate d.d_flags in
 				let path = make_path name priv d.d_meta (snd d.d_name) in
-				let c = adopt ctx m path (mk_class m path p (pos d.d_name)) in
+				let c = adopt ctx m path Kept_class (mk_class m path p (pos d.d_name)) in
 				(* we shouldn't load any other type until we propertly set cl_build *)
 				c.cl_build <- (fun() -> typing_error (s_type_path c.cl_path ^ " is not ready to be accessed, separate your type declarations in several files") p);
 				c.cl_module <- m;
@@ -187,7 +202,7 @@ module ModuleLevel = struct
 				let priv = List.mem EPrivate d.d_flags in
 				let path = make_path name priv d.d_meta p in
 				if Meta.has (Meta.Custom ":fakeEnum") d.d_meta then typing_error "@:fakeEnum enums is no longer supported in Haxe 4, use extern enum abstract instead" p;
-				let e = adopt ctx m path {
+				let e = adopt ctx m path Kept_enum {
 					e_path = path;
 					e_module = m;
 					e_pos = p;
@@ -201,7 +216,7 @@ module ModuleLevel = struct
 					e_extern = List.mem EExtern d.d_flags;
 					e_constrs = PMap.empty;
 					e_names = [];
-					e_type = adopt ctx m (("#enum type" :: fst path),snd path) (enum_module_type m path p);
+					e_type = adopt ctx m (("#enum type" :: fst path),snd path) Kept_typedef (enum_module_type m path p);
 				} in
 				if not e.e_extern then check_type_name name d.d_meta;
 				decls := (TEnumDecl e, decl) :: !decls;
@@ -212,7 +227,7 @@ module ModuleLevel = struct
 				has_declaration := true;
 				let priv = List.mem EPrivate d.d_flags in
 				let path = make_path name priv d.d_meta p in
-				let t = adopt ctx m path {(mk_typedef m path p (pos d.d_name) (mk_mono())) with
+				let t = adopt ctx m path Kept_typedef {(mk_typedef m path p (pos d.d_name) (mk_mono())) with
 					t_doc = d.d_doc;
 					t_private = priv;
 					t_meta = d.d_meta;
@@ -231,7 +246,7 @@ module ModuleLevel = struct
 				let priv = List.mem AbPrivate d.d_flags in
 				let path = make_path name priv d.d_meta p in
 				let p_enum_meta = Meta.maybe_get_pos Meta.Enum d.d_meta in
-				let a = adopt ctx m path {
+				let a = adopt ctx m path Kept_abstract {
 					a_path = path;
 					a_private = priv;
 					a_module = m;

@@ -77,6 +77,14 @@ let get_cache com = match com.Common.cache with
    module comes back with another imprint, every module that depends on it, directly or not, is typed again the
    next time it is needed. A module of the macro context always counts as changed, and for every module there is:
    its code runs, and what it gives to the types it builds cannot be told from here. *)
+(* Set while the server types again, on its own, what a change made stale (Server) *)
+let refreshing = ref false
+
+(* Set when a type could not be filled in place (it is not what it was: a class that became an abstract), until the
+   stale modules were typed again: they still point to the type that was there, and what is typed against them in
+   the meantime would be told that a type is not itself. *)
+let stale_unsafe = ref false
+
 let keeps_dependents com =
 	(Common.raw_defined com "display-keep-dependents" || Common.raw_defined com "display_keep_dependents")
 	&& not (Common.raw_defined com "display-keep-dependents-off" || Common.raw_defined com "display_keep_dependents_off")
@@ -84,6 +92,23 @@ let keeps_dependents com =
 let last_imprint_text = ref ""
 let imprint_texts : (path,string) Hashtbl.t = Hashtbl.create 0
 let keep_log com = Common.raw_defined com "display-keep-dependents-log" || Common.raw_defined com "display_keep_dependents_log"
+
+(* When what a module shows has changed, the modules that depend on it are stale: they are typed again, with new
+   types, by the server while nothing is asked of it. Until then a request does not wait for that: it uses them as
+   they are, and only types again, in place, the files it is asked about. What it tells of those files is right
+   (they are typed against what the changed module shows now); what it tells from the other files (the members a
+   completion proposes from a stale module) is what they were before the change, for a few seconds.
+   Without the idle refresh nothing would ever make them right: a request types them again itself, as before. *)
+let stale_reason = "what a dependency shows changed"
+let stale_own_reason = "what it shows changed"
+
+let is_stale_reason = function
+	| Tainted s -> s = stale_reason || s = stale_own_reason
+	| _ -> false
+
+let reads_stale com =
+	keeps_dependents com && not !refreshing && not !stale_unsafe
+	&& not (Common.raw_defined com "display-no-idle-refresh" || Common.raw_defined com "display_no_idle_refresh")
 
 let module_imprint m =
 	let b = Buffer.create 4096 in
@@ -153,7 +178,7 @@ let taint_dependents cs old =
 		List.iter (fun m ->
 			if not (Hashtbl.mem seen (key m)) then begin
 				Hashtbl.add seen (key m) ();
-				m.m_extra.m_cache_state <- MSBad (Tainted "what a dependency shows changed");
+				m.m_extra.m_cache_state <- MSBad (Tainted stale_reason);
 				(* Every module that points to one of these is one of these: they are typed again the way they
 				   always were, with types of their own, and nothing that is kept points to the old ones. Filling
 				   the old types in place is for a module that is typed again alone. *)
@@ -205,7 +230,7 @@ let apply_changed_modules cs com =
 		end else taint_dependents cs m in
 		(* The module itself is typed once more, with them: it points to the types of the modules it depends
 		   on, and when one of those depends on it too, that one is about to get new types. *)
-		m.m_extra.m_cache_state <- MSBad (Tainted "what it shows changed");
+		m.m_extra.m_cache_state <- MSBad (Tainted stale_own_reason);
 		Hashtbl.replace typed_afresh (m.m_extra.m_sign,m.m_path) ();
 		refresh_wanted := true;
 		refresh_file := Path.UniqueKey.lazy_path m.m_extra.m_file;
@@ -215,6 +240,9 @@ let apply_changed_modules cs com =
 let note_module cs com cc m =
 	if keeps_dependents com then begin
 		let old = cc#find_module_opt m.m_path in
+		(* (the module it takes the place of is not to be used any more by a module that still names it among what it
+		   depends on, whatever it was marked with) *)
+		(match old with Some old when old != m -> old.m_extra.m_cache_state <- MSBad (Tainted "replaced") | _ -> ());
 		match old with
 		| Some old when old == m -> ()
 		| _ when not (Hashtbl.mem taken_imprints m.m_id) -> ()
@@ -252,7 +280,7 @@ let note_module cs com cc m =
    it names that are not the ones of the cache any more (a class of a module that was typed again since, or of one
    that never reached the cache). Nothing that is kept may point to such a type: this is what keeping the
    dependents has to guarantee, and what the tests of it ask after each request. *)
-let check_kept cs =
+let check_kept cs (is_kept : (string * path) -> Obj.t -> bool) =
 	let found = ref 0 in
 	let told = Hashtbl.create 0 in
 	let current m =
@@ -262,8 +290,10 @@ let check_kept cs =
 		| None -> false)
 	in
 	let holder = ref "" in
-	let target what path m =
-		if not (current m) then begin
+	(* (a type of a module that had an error and is not in the cache is right to be named, when it is the one the
+	   module will be filled into the next time it is typed) *)
+	let target what path m o =
+		if not (current m) && not (is_kept (m.m_extra.m_sign,path) o) then begin
 			incr found;
 			let k = (!holder,path) in
 			if not (Hashtbl.mem told k) && Hashtbl.length told < 12 then begin
@@ -279,11 +309,11 @@ let check_kept cs =
 	let rec t depth ty = if depth < 6 then match ty with
 		| TMono r -> (match r.tm_type with Some ty -> t depth ty | None -> ())
 		| TInst(c,tl) ->
-			(match c.cl_kind with KTypeParameter _ | KExpr _ -> () | _ -> target "the class" c.cl_path c.cl_module);
+			(match c.cl_kind with KTypeParameter _ | KExpr _ -> () | _ -> target "the class" c.cl_path c.cl_module (Obj.repr c));
 			List.iter (t (depth + 1)) tl
-		| TEnum(e,tl) -> target "the enum" e.e_path e.e_module; List.iter (t (depth + 1)) tl
-		| TType(td,tl) -> target "the typedef" td.t_path td.t_module; List.iter (t (depth + 1)) tl
-		| TAbstract(a,tl) -> target "the abstract" a.a_path a.a_module; List.iter (t (depth + 1)) tl
+		| TEnum(e,tl) -> target "the enum" e.e_path e.e_module (Obj.repr e); List.iter (t (depth + 1)) tl
+		| TType(td,tl) -> target "the typedef" td.t_path td.t_module (Obj.repr td); List.iter (t (depth + 1)) tl
+		| TAbstract(a,tl) -> target "the abstract" a.a_path a.a_module (Obj.repr a); List.iter (t (depth + 1)) tl
 		| TFun(args,ret) -> List.iter (fun (_,_,ty) -> t (depth + 1) ty) args; t (depth + 1) ret
 		| TAnon an -> PMap.iter (fun _ cf -> t (depth + 2) cf.cf_type) an.a_fields
 		| TDynamic (Some ty) -> t (depth + 1) ty
@@ -309,6 +339,12 @@ let check_kept cs =
 	);
 	if !found > 0 then prerr_endline (Printf.sprintf "[check] %i names of a type that is not the one of the cache" !found)
 
+(* A stale module that a request typed again in place, because it was asked about it, is still one the server has
+   to type again with the others, with new types: it stays marked. *)
+let keep_stale com m =
+	if reads_stale com && Hashtbl.mem typed_afresh (m.m_extra.m_sign,m.m_path) then
+		m.m_extra.m_cache_state <- MSBad (Tainted stale_reason)
+
 (* Whether the request being handled got as far as leaving modules in the cache *)
 let cached_by_request = ref false
 
@@ -321,6 +357,7 @@ let rec cache_context cs com =
 		let cc = if m.m_extra.m_sign == sign then cc else cs#get_context m.m_extra.m_sign in
 		note_module cs com cc m;
 		cc#cache_module m.m_path m;
+		keep_stale com m
 	in
 	List.iter cache_module com.modules;
 	(match com.get_macros() with
@@ -343,6 +380,7 @@ let rec cache_context_partially cs com keep =
 			let cc = if m.m_extra.m_sign == sign then cc else cs#get_context m.m_extra.m_sign in
 			note_module cs com cc m;
 			cc#cache_module m.m_path m;
+			keep_stale com m;
 			incr num
 		end
 	);

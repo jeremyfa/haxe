@@ -573,6 +573,13 @@ let get_changed_directories sctx (ctx : Typecore.typer) =
 
 (* Checks if module [m] can be reused from the cache and returns None in that case. Otherwise, returns
    [Some m'] where [m'] is the module responsible for [m] not being reusable. *)
+let usable_stale com m =
+	match m.m_extra.m_cache_state with
+	| MSBad r ->
+		CommonCache.is_stale_reason r && CommonCache.reads_stale com
+		&& not (DisplayPosition.display_position#is_in_file (Path.UniqueKey.lazy_key m.m_extra.m_file))
+	| _ -> false
+
 let check_module sctx ctx m p =
 	let com = ctx.Typecore.com in
 	let cc = CommonCache.get_cache com in
@@ -675,8 +682,10 @@ let check_module sctx ctx m p =
 			| Dirty reason ->
 				Some reason
 		in
+		(* A stale module is used as it is, unless the request is about its file (CommonCache.reads_stale) *)
+		if usable_stale com m then None
 		(* If the module mark matches our compilation mark, we are done *)
-		if m.m_extra.m_checked = start_mark then begin match m.m_extra.m_cache_state with
+		else if m.m_extra.m_checked = start_mark then begin match m.m_extra.m_cache_state with
 			| MSGood | MSUnknown ->
 				None
 			| MSBad reason ->
@@ -765,7 +774,7 @@ let add_modules sctx ctx m p =
 				let keeps = CommonCache.keeps_dependents com || List.mem NoCheckDependencies m.m_extra.m_check_policy in
 				PMap.iter (fun _ m2 ->
 					match m2.m_extra.m_cache_state with
-					| MSBad _ when keeps -> ()
+					| MSBad _ when keeps && not (usable_stale com m2) -> ()
 					| _ -> add_modules (tabs ^ "  ") m0 m2
 				) m.m_extra.m_deps
 			)
@@ -825,14 +834,13 @@ let display_memory_alarm = lazy (ignore(Gc.create_alarm check_display_memory))
    falls through even where an exception is caught and taken for a module that could not be loaded, and nothing
    of what it typed is kept. It starts over at the next quiet moment. `-D display-no-idle-refresh` turns it off. *)
 let input_pending : (unit -> bool) ref = ref (fun () -> false)
-let refreshing = ref false
 let refresh_interrupted = ref false
 let last_request = ref 0.
 exception Refresh_interrupted
 
 let type_module sctx (ctx:Typecore.typer) mpath p =
 	check_display_memory();
-	if !refreshing && (!refresh_interrupted || !input_pending()) then begin
+	if !CommonCache.refreshing && (!refresh_interrupted || !input_pending()) then begin
 		refresh_interrupted := true;
 		raise Refresh_interrupted
 	end;
@@ -951,7 +959,11 @@ let cache_context_with_errors sctx ctx =
 		end
 	end
 
+(* (told by the defines of the last request: they may come from a file the arguments name) *)
+let idle_refresh_off = ref false
+
 let after_compilation sctx ctx =
+	idle_refresh_off := Common.raw_defined ctx.com "display-no-idle-refresh" || Common.raw_defined ctx.com "display_no_idle_refresh";
 	(* (with the check on: the errors that are not diagnostics of a file, which a client is not told) *)
 	if Common.raw_defined ctx.com "display-keep-dependents-check" || Common.raw_defined ctx.com "display_keep_dependents_check" then begin
 		let n = ref 0 in
@@ -960,7 +972,7 @@ let after_compilation sctx ctx =
 			prerr_endline (Printf.sprintf "[check] error outside the diagnostics: %s (%s:%i)" cm.cm_message cm.cm_pos.pfile cm.cm_pos.pmin)
 		end) (List.rev ctx.messages)
 	end;
-	if !refreshing && !refresh_interrupted then
+	if !CommonCache.refreshing && !refresh_interrupted then
 		(* (given up: nothing of it is kept) *)
 		()
 	else if not (has_error ctx) then
@@ -1147,11 +1159,11 @@ let rec process sctx comm args =
 	Std.finally (fun () -> display_memory_base := (-1); TypeloadModule.restore_adopted (fun m -> match (sctx.cs#get_context m.m_extra.m_sign)#find_module_opt m.m_path with Some m2 -> m2 == m | None -> false); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
 	run_delays sctx;
 	ServerMessage.stats stats (get_time() -. t0);
-	if List.mem "display-keep-dependents-check" args then CommonCache.check_kept sctx.cs;
+	if List.mem "display-keep-dependents-check" args then CommonCache.check_kept sctx.cs TypeloadModule.is_kept_object;
 	if List.mem "display-keep-dependents-log" args then prerr_endline (Printf.sprintf "[keep] %i tasks wait, heap %i MB" sctx.cs#count_tasks (heap_megabytes()));
-	if not !refreshing then begin
+	if not !CommonCache.refreshing then begin
 		last_request := get_time();
-		if !CommonCache.refresh_wanted && (List.mem "display-no-idle-refresh" args || List.mem "display_no_idle_refresh" args) then CommonCache.refresh_wanted := false;
+		if !CommonCache.refresh_wanted && !idle_refresh_off then CommonCache.refresh_wanted := false;
 		if !CommonCache.refresh_wanted then begin
 			CommonCache.refresh_wanted := false;
 			let rec strip = function
@@ -1178,14 +1190,15 @@ let rec process sctx comm args =
 					Unix.sleepf 0.02;
 					sctx.cs#add_task (task())
 				end else begin
-					refreshing := true;
+					CommonCache.refreshing := true;
 					refresh_interrupted := false;
 					ServerMessage.message "Typing again, while nothing is asked, what a change made stale";
 					(try process sctx (Communication.create_pipe sctx (fun s -> ServerMessage.message ("(typing again) " ^ (if String.length s < 600 then s else String.sub s 0 600)))) args with e -> ServerMessage.message ("(typing again) stopped by " ^ Printexc.to_string e));
-					refreshing := false;
+					CommonCache.refreshing := false;
 					(* What was typed before is collected at once, unless something is asked already: done in slices
 					   between the requests, the heap was seen to grow by half as much again, the next typing coming
 					   before the memory of this one could be taken back. *)
+					if not !refresh_interrupted then CommonCache.stale_unsafe := false;
 					if not !refresh_interrupted && not (!input_pending()) then Gc.full_major();
 					CommonCache.refresh_wanted := false;
 					if !refresh_interrupted then begin
