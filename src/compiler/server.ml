@@ -654,7 +654,11 @@ let check_module sctx ctx m p =
 				check_module_shadowing (get_changed_directories sctx mctx) m
 		in
 		let has_policy policy = List.mem policy m.m_extra.m_check_policy || match policy with
-			| NoCheckDependencies when CommonCache.keeps_dependents com -> true
+			(* (except the file the request is about: it is typed again when a module it depends on was. What a
+			   request types of a kept display file (DisplayTexpr) would load that module before its classes are
+			   built, and find them empty) *)
+			| NoCheckDependencies when CommonCache.keeps_dependents com ->
+				not (DisplayPosition.display_position#is_in_file (Path.UniqueKey.lazy_key m.m_extra.m_file))
 			| NoCheckShadowing | NoCheckFileTimeModification when !ServerConfig.do_not_check_modules && !Parser.display_mode <> DMNone -> true
 			| _ -> false
 		in
@@ -971,9 +975,13 @@ let after_compilation sctx ctx =
 	(* (with the check on: the errors that are not diagnostics of a file, which a client is not told) *)
 	if Common.raw_defined ctx.com "display-keep-dependents-check" || Common.raw_defined ctx.com "display_keep_dependents_check" then begin
 		let n = ref 0 in
+		let where = if !CommonCache.refreshing then (if !refresh_interrupted then " [refresh, interrupted]" else " [refresh]") else begin
+			let p = DisplayPosition.display_position#get in
+			Printf.sprintf " [%s %s:%i]" (DisplayTypes.DisplayMode.to_string ctx.com.display.dms_kind) (Filename.basename p.pfile) p.pmin
+		end in
 		List.iter (fun cm -> if cm.cm_severity = MessageSeverity.Error && !n < 5 then begin
 			incr n;
-			prerr_endline (Printf.sprintf "[check] error outside the diagnostics: %s (%s:%i)" cm.cm_message cm.cm_pos.pfile cm.cm_pos.pmin)
+			prerr_endline (Printf.sprintf "[check] error outside the diagnostics%s: %s (%s:%i)" where cm.cm_message cm.cm_pos.pfile cm.cm_pos.pmin)
 		end) (List.rev ctx.messages)
 	end;
 	if !CommonCache.refreshing && !refresh_interrupted then

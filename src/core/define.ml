@@ -151,6 +151,9 @@ let get_signature def =
 			| "display" | "use_rtti_doc" | "macro_times" | "display_details" | "no_copt" | "display_stdin"
 			| "message.reporting" | "message.log_file" | "message.log_format" | "message.no_color"
 			| "dump" | "dump_dependencies" | "dump_ignore_var_ids" -> acc
+			(* (set on every completion and diagnostics request, which share the cache of the compilations) *)
+			| "display_keep_dependents" | "display_keep_dependents_off" | "display_keep_dependents_check"
+			| "display_keep_dependents_log" -> acc
 			| _ -> (k ^ "=" ^ v) :: acc
 		) def.values [] in
 		let str = String.concat "@" (List.sort compare defines) in

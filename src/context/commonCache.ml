@@ -69,7 +69,8 @@ let get_cache com = match com.Common.cache with
 	| Some cache ->
 		cache
 
-(* With `-D display-keep-dependents` (given by what asks for completion, never by a compilation), a module that is
+(* With `-D display-keep-dependents` (set on every completion, hover or diagnostics request by Compiler.process_actx,
+   unless `-D display-keep-dependents-off` is given), a module that is
    typed again does not make the modules that depend on it be typed again: they are kept, and they still point to
    the types of the module, which are filled again in place (TypeloadModule.adopt). That is right as long as what
    the other modules can see of the module did not change. What they can see is told by an imprint taken when the
@@ -106,8 +107,11 @@ let is_stale_reason = function
 	| Tainted s -> s = stale_reason || s = stale_own_reason
 	| _ -> false
 
+(* Set for each compilation by Compiler.process_actx: whether it is a completion, a hover or diagnostics *)
+let display_request = ref false
+
 let reads_stale com =
-	keeps_dependents com && not !refreshing && not !stale_unsafe
+	keeps_dependents com && !display_request && not !refreshing && not !stale_unsafe
 	&& not (Common.raw_defined com "display-no-idle-refresh" || Common.raw_defined com "display_no_idle_refresh")
 
 let module_imprint m =
@@ -197,7 +201,7 @@ let taint_dependents cs old =
 let taken_imprints : (int,Digest.t option * string) Hashtbl.t = Hashtbl.create 0
 
 let rec take_imprints com =
-	if keeps_dependents com then begin
+	begin
 		let cc = get_cache com in
 		com.module_lut#iter (fun _ m ->
 			match cc#find_module_opt m.m_path with
@@ -238,7 +242,13 @@ let apply_changed_modules cs com =
 	) l
 
 let note_module cs com cc m =
-	if keeps_dependents com then begin
+	if not (keeps_dependents com) then begin
+		(* A compilation keeps the imprint of what it typed, for the requests that come after it, and marks nothing:
+		   it typed again what depends on a changed module, as it always does *)
+		match Hashtbl.find_opt taken_imprints m.m_id with
+		| Some (imprint,_) -> Hashtbl.remove taken_imprints m.m_id; ignore(cc#set_module_imprint m.m_path imprint)
+		| None -> ()
+	end else begin
 		let old = cc#find_module_opt m.m_path in
 		(* (the module it takes the place of is not to be used any more by a module that still names it among what it
 		   depends on, whatever it was marked with) *)

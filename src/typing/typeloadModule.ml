@@ -75,8 +75,18 @@ let is_kept_object key (o : Obj.t) =
 	| None -> false
 
 let adopt (ctx : Typecore.typer) m (path : path) (kind : kept_kind) (fresh : 'a) : 'a =
-	if not (CommonCache.keeps_dependents ctx.com || List.mem NoCheckDependencies m.m_extra.m_check_policy) then fresh
-	else begin
+	(* (never in the macro context: the interpreter knows a type by its object, and would keep running the code of
+	   what was there. A module of the macro context that is typed again makes everything be typed again anyway) *)
+	if ctx.com.is_macro_context then fresh
+	else if not (CommonCache.keeps_dependents ctx.com || List.mem NoCheckDependencies m.m_extra.m_check_policy) then begin
+		(* A compilation shares the cache of the requests, and types a module afresh like before: if it gets to keep
+		   what it typed, the new type is the one the next request fills in place (restore_adopted). It has to be
+		   known even if no request typed it yet: the modules this compilation keeps point to it. *)
+		let key = (m.m_extra.m_sign,path) in
+		if ctx.com.display.dms_full_typing && ctx.com.display.dms_populate_cache then
+			typed_afresh_done := ((m.m_extra.m_sign,m.m_path),key,(kind,Obj.repr fresh)) :: !typed_afresh_done;
+		fresh
+	end else begin
 		let key = (m.m_extra.m_sign,path) in
 		let r = Obj.repr fresh in
 		match Hashtbl.find_opt kept_types key with

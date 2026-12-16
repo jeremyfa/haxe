@@ -336,7 +336,8 @@ let do_type ctx tctx actx =
 		Finalization.finalize tctx;
 	);
 	Hashtbl.reset CommonCache.taken_imprints;
-	if com.display.dms_full_typing && com.display.dms_populate_cache then CommonCache.take_imprints com;
+	(* (a compilation in a server too: the requests that come after it compare what they type with what it typed) *)
+	if com.display.dms_full_typing && com.display.dms_populate_cache && ctx.comm.is_server then CommonCache.take_imprints com;
 	com.stage <- CTypingDone;
 	(* If we are trying to find references, let's syntax-explore everything we know to check for the
 		identifier we are interested in. We then type only those modules that contain the identifier. *)
@@ -500,6 +501,17 @@ let catch_completion_and_exit ctx callbacks run =
 
 let process_actx ctx actx =
 	DisplayProcessing.process_display_arg ctx actx;
+	(* A completion, a hover or diagnostics keeps the modules that depend on an edited file (CommonCache), unless
+	   `-D display-keep-dependents-off` is given. A compilation does not, unless its arguments give the define (as
+	   the cache an editor builds with `--no-output` has to, to be the one its requests use: the define is part of
+	   the signature of a cache). Even then, only a request reads stale modules as they are
+	   (CommonCache.reads_stale): a compilation types them again. *)
+	let com = ctx.com in
+	let for_display = com.display.dms_kind <> DMNone || com.report_mode <> RMNone in
+	CommonCache.display_request := for_display;
+	if for_display
+		&& not (raw_defined com "display-keep-dependents-off" || raw_defined com "display_keep_dependents_off") then
+		raw_define com "display-keep-dependents";
 	List.iter (fun s ->
 		ctx.com.warning WDeprecated [] s null_pos
 	) actx.deprecations;
