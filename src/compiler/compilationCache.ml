@@ -9,6 +9,8 @@ type cached_file = {
 	c_time : float;
 	c_package : string list;
 	c_decls : type_decl list;
+	(* The function bodies taken out of c_decls to save memory, serialized (see strip_bodies). *)
+	c_bodies : string option;
 	mutable c_module_name : string option;
 	mutable c_pdi : Parser.parser_display_information;
 }
@@ -22,6 +24,43 @@ type cached_native_lib = {
 	c_nl_mtime : float;
 	c_nl_files : (path,Ast.package) Hashtbl.t;
 }
+
+(* Calls [g] on the body of every function of the declarations, always in the same order, and puts what it
+   returns in its place. *)
+let map_bodies g decls =
+	let func f = match f.f_expr with
+		| Some e -> { f with f_expr = Some (g e) }
+		| None -> f
+	in
+	let field cff = match cff.cff_kind with
+		| FFun f -> { cff with cff_kind = FFun (func f) }
+		| _ -> cff
+	in
+	List.map (fun (d,p) -> match d with
+		| EClass c -> EClass { c with d_data = List.map field c.d_data },p
+		| EAbstract a -> EAbstract { a with d_data = List.map field a.d_data },p
+		| EStatic ({ d_data = FFun f } as s) -> EStatic { s with d_data = FFun (func f) },p
+		| _ -> d,p
+	) decls
+
+(* The function bodies take a large part of the memory of the parsed files, and are only needed again to type
+   the module, which is in the cache already when they are taken out. Serialized, they take a few times less
+   memory, which the collector doesn't have to go through. They come back as they were: parsing the file again
+   would not give the same thing if it was parsed from another text, or at another display position. *)
+let strip_bodies decls =
+	let bodies = DynArray.create () in
+	let decls = map_bodies (fun ((_,p) as e) -> DynArray.add bodies e; (EBlock [],p)) decls in
+	decls,Marshal.to_string (DynArray.to_array bodies) []
+
+let restore_bodies decls s =
+	let bodies : expr array = Marshal.from_string s 0 in
+	let i = ref 0 in
+	map_bodies (fun _ -> let e = bodies.(!i) in incr i; e) decls
+
+(* The declarations of a cached file, with their function bodies. *)
+let decls_of cfile = match cfile.c_bodies with
+	| None -> cfile.c_decls
+	| Some s -> restore_bodies cfile.c_decls s
 
 class context_cache (index : int) = object(self)
 	val files : (Path.UniqueKey.t,cached_file) Hashtbl.t = Hashtbl.create 0
@@ -74,7 +113,38 @@ class context_cache (index : int) = object(self)
 		| None -> (try Digest.file (Path.UniqueKey.to_string key) <> d with _ -> true)
 
 	method cache_file key path time data pdi =
-		Hashtbl.replace files key { c_file_path = path; c_time = time; c_package = fst data; c_decls = snd data; c_module_name = None; c_pdi = pdi }
+		Hashtbl.replace files key { c_file_path = path; c_time = time; c_package = fst data; c_decls = snd data; c_bodies = None; c_module_name = None; c_pdi = pdi }
+
+	(* Takes the function bodies out of a parsed file whose module is typed in this context. Returns true if
+	   it did. *)
+	method strip_file key keep =
+		match Hashtbl.find_opt files key with
+		| Some f when f.c_bodies = None && f.c_file_path <> keep ->
+			let module_name = match f.c_module_name with
+				| Some name -> name
+				| None -> Path.module_name_of_file f.c_file_path
+			in
+			if Hashtbl.mem modules (f.c_package,module_name) then begin
+				begin match (try Some (strip_bodies f.c_decls) with _ -> None) with
+				| Some (decls,bodies) ->
+					Hashtbl.replace files key { f with c_decls = decls; c_bodies = Some bodies };
+					true
+				| None ->
+					false
+				end
+			end else
+				false
+		| _ ->
+			false
+
+	(* Puts the function bodies of a file back, and returns it. *)
+	method unstrip_file key f =
+		match f.c_bodies with
+		| None -> f
+		| Some _ ->
+			let f = { f with c_decls = decls_of f; c_bodies = None } in
+			Hashtbl.replace files key f;
+			f
 
 	method remove_file key =
 		try

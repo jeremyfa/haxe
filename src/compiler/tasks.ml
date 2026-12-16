@@ -57,6 +57,32 @@ class gc_task (cs : CompilationCache.t) = object(self)
 		end
 end
 
+(* Takes the function bodies out of the parsed files whose module is typed, a few files per task so a request
+   never waits long. [keep] is the file of the last request, which the next one is likely to parse again. *)
+class strip_bodies_task (cs : CompilationCache.t) (pending : (CompilationCache.context_cache * Path.UniqueKey.t) list) (keep : string) = object(self)
+	inherit server_task ["strip bodies"] 90
+
+	method private execute =
+		let rec loop n l = match l with
+			| [] ->
+				()
+			| _ when n = 0 ->
+				cs#add_task (new strip_bodies_task cs l keep)
+			| (cc,key) :: l ->
+				ignore(cc#strip_file key keep);
+				loop (n - 1) l
+		in
+		loop 200 pending
+end
+
+let add_strip_bodies_task (cs : CompilationCache.t) keep =
+	let pending = List.fold_left (fun acc cc ->
+		Hashtbl.fold (fun key f acc ->
+			if f.c_bodies <> None then acc else (cc,key) :: acc
+		) cc#get_files acc
+	) [] cs#get_contexts in
+	if pending <> [] then cs#add_task (new strip_bodies_task cs pending keep)
+
 class class_maintenance_task (cs : CompilationCache.t) (c : tclass) = object(self)
 	inherit server_task ["module maintenance"] 70
 

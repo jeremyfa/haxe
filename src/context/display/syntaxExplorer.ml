@@ -171,7 +171,7 @@ let explore_uncached_modules tctx cs symbols =
 		if Hashtbl.mem modules (cfile.c_package,module_name) then
 			acc
 		else try
-			find_in_syntax symbols (cfile.c_package,cfile.c_decls);
+			find_in_syntax symbols (cfile.c_package,decls_of cfile);
 			acc
 		with Exit ->
 			begin try

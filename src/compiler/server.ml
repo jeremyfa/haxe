@@ -58,6 +58,10 @@ let parse_file cs com file p =
 			try
 				let cfile = cc#find_file fkey in
 				if cfile.c_time <> ftime then raise Not_found;
+				let cfile = if cfile.c_bodies = None then cfile else begin
+					ServerMessage.parsed com "" (ffile,"cached, function bodies put back");
+					cc#unstrip_file fkey cfile
+				end in
 				Parser.ParseSuccess((cfile.c_package,cfile.c_decls),false,cfile.c_pdi)
 			with Not_found ->
 				cc#set_file_source fkey (try List.assoc fkey com.file_contents with Not_found -> None);
@@ -590,7 +594,7 @@ let check_module sctx ctx m p =
 			(* We must use the module path here because the file path is absolute and would cause
 				positions in the parsed declarations to differ. *)
 			let new_data = TypeloadParse.parse_module ctx m.m_path p in
-			cfile.c_decls <> snd new_data
+			decls_of cfile <> snd new_data
 		with Not_found ->
 			true
 	in
@@ -1271,10 +1275,12 @@ and wait_loop verbose accept =
 				exit (-1);
 			end;
 		end;
+		let display_file = Path.get_full_path (DisplayPosition.display_position#get).pfile in
 		(* Close connection and perform some cleanup *)
 		close();
 		current_stdin := None;
 		cleanup();
+		Tasks.add_strip_bodies_task cs display_file;
 		update_heap();
 		(* If our connection always blocks, we have to execute all pending tasks now. *)
 		if not support_nonblock then
