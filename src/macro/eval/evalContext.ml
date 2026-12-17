@@ -535,6 +535,10 @@ let get_proto_field_index proto name =
 	try get_proto_field_index_raise proto name
 	with Not_found -> Error.typing_error (Printf.sprintf "Field index for %s not found on prototype %s" (rev_hash name) (rev_hash proto.ppath)) null_pos
 
+let get_proto_field_index_p proto name p =
+	try get_proto_field_index_raise proto name
+	with Not_found -> Error.typing_error (Printf.sprintf "Field index for %s not found on prototype %s" (rev_hash name) (rev_hash proto.ppath)) p
+
 let get_instance_field_index_raise proto name =
 	IntMap.find name proto.pinstance_names
 

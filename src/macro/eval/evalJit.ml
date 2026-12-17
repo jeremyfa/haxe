@@ -426,7 +426,7 @@ and jit_expr jit return e =
 				| Var _ -> false
 			in
 			let lazy_proto_field proto =
-				let i = get_proto_field_index proto name in
+				let i = get_proto_field_index_p proto name e.epos in
 				lazy (match proto.pfields.(i) with VFunction (f,_) -> f | v -> cannot_call v e.epos)
 			in
 			let jit_with_null_check ef =
@@ -541,7 +541,7 @@ and jit_expr jit return e =
 			| FStatic({cl_path=path},_) | FEnum({e_path=path},_)
 			| FInstance({cl_path=path},_,{cf_kind = Method (MethNormal | MethInline)}) ->
 				let proto = get_static_prototype ctx (path_hash path) e1.epos in
-				emit_proto_field_read proto (get_proto_field_index proto name)
+				emit_proto_field_read proto (get_proto_field_index_p proto name e.epos)
 			| FInstance(c,_,_) when not (has_class_flag c CInterface) ->
 				let proto = get_instance_prototype ctx (path_hash c.cl_path) e1.epos in
 				let i = get_instance_field_index proto name e1.epos in

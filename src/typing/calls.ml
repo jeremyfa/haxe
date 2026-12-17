@@ -23,8 +23,9 @@ let make_call ctx e params t ?(force_inline=false) p =
 	in
 	try
 		(* What is told from the typed code of a file is told of the calls as they are written: a call is never
-		   replaced by the code of what it calls, forced or not, whether or not that code happens to be typed. *)
-		if Common.is_typed_code_report ctx.com then raise Exit;
+		   replaced by the code of what it calls, forced or not, whether or not that code happens to be typed.
+		   Not in the macros, which run: an inline function has no body of its own to call there. *)
+		if Common.is_typed_code_report ctx.com && not ctx.com.is_macro_context then raise Exit;
 		let ethis,cl,f = match e.eexpr with
 			| TField (ethis,fa) ->
 				let co,cf = match fa with
