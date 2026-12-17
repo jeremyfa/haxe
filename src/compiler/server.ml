@@ -842,15 +842,13 @@ let display_memory_alarm = lazy (ignore(Gc.create_alarm check_display_memory))
    falls through even where an exception is caught and taken for a module that could not be loaded, and nothing
    of what it typed is kept. It starts over at the next quiet moment. `-D display-no-idle-refresh` turns it off. *)
 let input_pending : (unit -> bool) ref = ref (fun () -> false)
-let refresh_interrupted = ref false
 let last_request = ref 0.
-exception Refresh_interrupted
 
 let type_module sctx (ctx:Typecore.typer) mpath p =
 	check_display_memory();
-	if !CommonCache.refreshing && (!refresh_interrupted || !input_pending()) then begin
-		refresh_interrupted := true;
-		raise Refresh_interrupted
+	if !CommonCache.refreshing && (!CommonCache.refresh_interrupted || !input_pending()) then begin
+		CommonCache.refresh_interrupted := true;
+		raise CommonCache.Interrupted
 	end;
 	let t = Timer.timer ["server";"module cache"] in
 	let com = ctx.Typecore.com in
@@ -970,12 +968,15 @@ let cache_context_with_errors sctx ctx =
 (* (told by the defines of the last request: they may come from a file the arguments name) *)
 let idle_refresh_off = ref false
 
+let diagnostics_have_errors com =
+	List.exists (fun (_,_,_,sev,_) -> sev = MessageSeverity.Error) com.shared.shared_display_information.diagnostics_messages
+
 let after_compilation sctx ctx =
 	idle_refresh_off := Common.raw_defined ctx.com "display-no-idle-refresh" || Common.raw_defined ctx.com "display_no_idle_refresh";
 	(* (with the check on: the errors that are not diagnostics of a file, which a client is not told) *)
 	if Common.raw_defined ctx.com "display-keep-dependents-check" || Common.raw_defined ctx.com "display_keep_dependents_check" then begin
 		let n = ref 0 in
-		let where = if !CommonCache.refreshing then (if !refresh_interrupted then " [refresh, interrupted]" else " [refresh]") else begin
+		let where = if !CommonCache.refreshing then (if !CommonCache.refresh_interrupted then " [refresh, interrupted]" else " [refresh]") else begin
 			let p = DisplayPosition.display_position#get in
 			Printf.sprintf " [%s %s:%i]" (DisplayTypes.DisplayMode.to_string ctx.com.display.dms_kind) (Filename.basename p.pfile) p.pmin
 		end in
@@ -984,10 +985,14 @@ let after_compilation sctx ctx =
 			prerr_endline (Printf.sprintf "[check] error outside the diagnostics%s: %s (%s:%i)" where cm.cm_message cm.cm_pos.pfile cm.cm_pos.pmin)
 		end) (List.rev ctx.messages)
 	end;
-	if !CommonCache.refreshing && !refresh_interrupted then
+	if !CommonCache.refreshing && !CommonCache.refresh_interrupted then
 		(* (given up: nothing of it is kept) *)
 		()
-	else if not (has_error ctx) then
+	(* Diagnostics collect the errors of the code without stopping, and the request is not told it has some: with
+	   dependents kept, a module typed with an error would be cached as a good one, and a check of the whole project
+	   that reuses it would not see the error any more. The files that have errors are left out, as for a request
+	   that has some. *)
+	else if not (has_error ctx) && not (CommonCache.keeps_dependents ctx.com && diagnostics_have_errors ctx.com) then
 		maybe_cache_context sctx ctx.com
 	else if Common.defined ctx.com Define.ServerCacheOnError || CommonCache.keeps_dependents ctx.com then
 		(* (with dependents kept, what was typed again because a dependency changed has to stay typed while a file has
@@ -1130,10 +1135,20 @@ let enable_cache_mode sctx =
 
 let heap_after_collection = ref 0
 
+(* Once a check of the whole project is over (CommonCache.global_check): what was stale is not any more, unless it
+   gave way to another request *)
+let end_global_check () =
+	if !CommonCache.global_check then begin
+		CommonCache.global_check := false;
+		CommonCache.refreshing := false;
+		if not !CommonCache.refresh_interrupted then CommonCache.stale_unsafe := false
+	end
+
 let rec process sctx comm args =
 	let t0 = get_time() in
 	ServerMessage.arguments args;
 	reset sctx;
+	Hashtbl.reset CommonCache.typed_now;
 	let api = {
 		on_context_create = (fun () ->
 			sctx.compilation_step <- sctx.compilation_step + 1;
@@ -1168,7 +1183,7 @@ let rec process sctx comm args =
 	end;
 	if List.mem "--display" args then display_memory_base := heap_megabytes();
 	CommonCache.cached_by_request := false;
-	Std.finally (fun () -> display_memory_base := (-1); TypeloadModule.restore_adopted (fun m -> match (sctx.cs#get_context m.m_extra.m_sign)#find_module_opt m.m_path with Some m2 -> m2 == m | None -> false); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
+	Std.finally (fun () -> display_memory_base := (-1); end_global_check(); TypeloadModule.restore_adopted (fun m -> match (sctx.cs#get_context m.m_extra.m_sign)#find_module_opt m.m_path with Some m2 -> m2 == m | None -> false); sctx.cs#restore_request_taint) (fun () -> Compiler.HighLevel.entry api comm args) ();
 	run_delays sctx;
 	ServerMessage.stats stats (get_time() -. t0);
 	if List.mem "display-keep-dependents-check" args then CommonCache.check_kept sctx.cs TypeloadModule.is_kept_object;
@@ -1203,17 +1218,17 @@ let rec process sctx comm args =
 					sctx.cs#add_task (task())
 				end else begin
 					CommonCache.refreshing := true;
-					refresh_interrupted := false;
+					CommonCache.refresh_interrupted := false;
 					ServerMessage.message "Typing again, while nothing is asked, what a change made stale";
 					(try process sctx (Communication.create_pipe sctx (fun s -> ServerMessage.message ("(typing again) " ^ (if String.length s < 600 then s else String.sub s 0 600)))) args with e -> ServerMessage.message ("(typing again) stopped by " ^ Printexc.to_string e));
 					CommonCache.refreshing := false;
 					(* What was typed before is collected at once, unless something is asked already: done in slices
 					   between the requests, the heap was seen to grow by half as much again, the next typing coming
 					   before the memory of this one could be taken back. *)
-					if not !refresh_interrupted then CommonCache.stale_unsafe := false;
-					if not !refresh_interrupted && not (!input_pending()) then Gc.full_major();
+					if not !CommonCache.refresh_interrupted then CommonCache.stale_unsafe := false;
+					if not !CommonCache.refresh_interrupted && not (!input_pending()) then Gc.full_major();
 					CommonCache.refresh_wanted := false;
-					if !refresh_interrupted then begin
+					if !CommonCache.refresh_interrupted then begin
 						ServerMessage.message "Given up: something is asked";
 						last_request := get_time();
 						sctx.cs#add_task (task())

@@ -333,6 +333,35 @@ let do_type ctx tctx actx =
 		| _ ->
 			List.iter load (List.rev actx.classes)
 		end;
+		(* A check of the whole project types what changed since the cache was filled, and what that made stale: no
+		   request is about those files, and what was cached keeps its place without them (CommonCache.global_check).
+		   They come after the classes, one at a time, and only those the typing did not bring: asked for before, or
+		   in another order, build macros that depend on each other see classes that are not built yet. *)
+		if !CommonCache.global_check then begin
+			let cc = CommonCache.get_cache com in
+			(* The bad modules of the cache, and the bad ones the cached modules depend on: a module typed with an error
+			   is left out of the cache, and the modules that depend on it skip it *)
+			let seen = Hashtbl.create 0 in
+			let pending = ref [] in
+			let consider (m:Type.module_def) = match m.m_extra.m_kind,m.m_extra.m_cache_state with
+				| Type.MCode,Type.MSBad _ when not (Hashtbl.mem seen m.m_path) && Sys.file_exists (Path.UniqueKey.lazy_path m.m_extra.m_file) ->
+					Hashtbl.add seen m.m_path ();
+					pending := m.m_path :: !pending
+				| _ -> ()
+			in
+			Hashtbl.iter (fun _ (m:Type.module_def) ->
+				consider m;
+				PMap.iter (fun _ m2 -> consider m2) m.m_extra.m_deps
+			) cc#get_modules;
+			let pending = !pending in
+			if CommonCache.keep_log com then prerr_endline (Printf.sprintf "[keep] global check: %i modules to type again (%s)" (List.length pending) (String.concat ", " (List.map s_type_path (ExtList.List.take 8 pending))));
+			List.iter (fun path ->
+				if not (com.module_lut#mem path) then begin
+					Typecore.flush_pass tctx Typecore.PFinal "global check";
+					load path
+				end
+			) (List.sort compare pending)
+		end;
 		Finalization.finalize tctx;
 	);
 	Hashtbl.reset CommonCache.taken_imprints;
@@ -468,6 +497,11 @@ with
 		error ctx ("Error: No completion point was found") null_pos
 	| DisplayException.DisplayException dex ->
 		DisplayOutput.handle_display_exception ctx dex
+	| CommonCache.Interrupted when !CommonCache.global_check ->
+		(* A check of the whole project that gave way to another request: the client is told, and asks again *)
+		(match com.json_out with
+		| Some api -> api.send_error [Json.JString "Interrupted"]
+		| None -> error ctx "Interrupted" null_pos)
 	| Out_of_memory | EvalExceptions.Sys_exit _ | Hlinterp.Sys_exit _ | DisplayProcessingGlobals.Completion _ as exc ->
 		(* We don't want these to be caught by the catchall below *)
 		raise exc
@@ -512,6 +546,14 @@ let process_actx ctx actx =
 	if for_display
 		&& not (raw_defined com "display-keep-dependents-off" || raw_defined com "display_keep_dependents_off") then
 		raw_define com "display-keep-dependents";
+	(* The diagnostics of no file check the whole project. With dependents kept, nothing would type again what changed
+	   (no request is about it) nor what is stale (it is read as it is): the check types them, as the refresh does,
+	   and gives way to a request that comes in the meantime (it then answers that it was interrupted). *)
+	if CommonCache.keeps_dependents com && com.report_mode = RMDiagnostics [] && not !CommonCache.refreshing then begin
+		CommonCache.global_check := true;
+		CommonCache.refreshing := true;
+		CommonCache.refresh_interrupted := false
+	end;
 	List.iter (fun s ->
 		ctx.com.warning WDeprecated [] s null_pos
 	) actx.deprecations;

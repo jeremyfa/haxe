@@ -190,7 +190,12 @@ let collect (tctx : Typecore.typer) file =
 	   inlined from it), typed for a compilation and not the way this request types the file *)
 	let of_file t = Path.UniqueKey.lazy_key (t_infos t).mt_module.m_extra.m_file = file_key in
 	let rec all com =
-		List.iter (fun t -> if of_file t then decl t) com.types;
+		(* (every type is declared all the same: an annotation of the file names types of other files, and of the
+		   standard library, whose kind is told from there) *)
+		List.iter (fun t -> if of_file t then decl t else begin
+			let infos = t_infos t in
+			declare_type infos.mt_name_pos (snd infos.mt_path) (kind_of_module_type t)
+		end) com.types;
 		Option.may all (com.get_macros())
 	in
 	all com;

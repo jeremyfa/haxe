@@ -382,6 +382,13 @@ let emit_diagnostics com =
 	(match com.Common.json_out with
 	| None -> die "" __LOC__
 	| Some api ->
+		(* A check of the whole project that gave way to another request tells it: what it typed is not kept, and
+		   what it found is not the whole of it. The client asks again later. *)
+		if !CommonCache.global_check && !CommonCache.refresh_interrupted then begin
+			DisplayPosition.display_position#reset;
+			api.send_error [Json.JString "Interrupted"];
+			raise Abort
+		end;
 		let dctx = Diagnostics.run com in
 		let diagnostics = DiagnosticsPrinter.json_of_diagnostics com dctx in
 		DisplayPosition.display_position#reset;

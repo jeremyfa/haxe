@@ -146,6 +146,70 @@ class KeepDependents extends TestCase {
 		Assert.isFalse(hasErrorMessage("should be Dep"));
 	}
 
+	// The errors only: the check of the whole project tells the warnings of the standard library too
+	static function errorsOf(res:haxe.ds.ReadOnlyArray<{file:FsPath, diagnostics:haxe.ds.ReadOnlyArray<Diagnostic<Any>>}>) {
+		var l = [];
+		for (f in res)
+			for (d in f.diagnostics)
+				if (d.severity == Error)
+					l.push(Std.string(d.args));
+		return l.join("\n");
+	}
+
+	static final DEP_BROKEN = "class Dep {
+	public static function value():Int {
+		return 'a';
+	}
+}";
+
+	// The diagnostics of no file check the whole project: a file edited since the cache was filled is typed again,
+	// although no request is about it
+	function testGlobalCheckSeesAnEditedFile(_) {
+		vfs.putContent("Main.hx", TOP);
+		vfs.putContent("Mid.hx", MID);
+		vfs.putContent("Dep.hx", DEP);
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.equals("", errorsOf(res)));
+		edit("Dep.hx", DEP_BROKEN);
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dep.hx")});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.stringContains("String should be Int", errorsOf(res)));
+		edit("Dep.hx", DEP_BODY);
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dep.hx")});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.equals("", errorsOf(res)));
+		// What depends on Dep was kept: only Dep was typed again
+		Assert.isFalse(hasMessage("skipping Mid"));
+	}
+
+	// The diagnostics of a file collect the errors of the others without being told they have some: a module typed
+	// with an error is left out of the cache, and the check of the whole project that comes after types it again
+	function testGlobalCheckAfterTheDiagnosticsOfAnotherFile(_) {
+		vfs.putContent("Main.hx", TOP);
+		vfs.putContent("Mid.hx", MID);
+		vfs.putContent("Dep.hx", DEP_BROKEN);
+		runHaxe(ARGS);
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {file: new FsPath("Main.hx")}, res -> {});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.stringContains("String should be Int", errorsOf(res)));
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.stringContains("String should be Int", errorsOf(res)));
+	}
+
+	// When what a file shows changed, its dependents are stale once the check that typed it is cached: the next check
+	// types them, and tells their errors. Putting the file back, they are typed once more, then the checks are quiet.
+	function testGlobalCheckReachesDependentsOfASignatureChange(_) {
+		putFiles(DEP);
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.equals("", errorsOf(res)));
+		edit("Dep.hx", DEP_STRING);
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dep.hx")});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> {});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.stringContains("String should be Int", errorsOf(res)));
+		var withTheModeOff = "";
+		runHaxeJsonCb(ARGS.concat(OFF), DisplayMethods.Diagnostics, {}, res -> withTheModeOff = errorsOf(res));
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.equals(withTheModeOff, errorsOf(res)));
+		edit("Dep.hx", DEP);
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dep.hx")});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> {});
+		runHaxeJsonCb(ARGS, DisplayMethods.Diagnostics, {}, res -> Assert.equals("", errorsOf(res)));
+		Assert.isFalse(hasErrorMessage("should be"));
+	}
+
 	// A macro of a file typed again: the interpreter must run the code of the new class (issue 9077 after an edit)
 	function testMacroOfAnEditedFile(_) {
 		var main = Marker.extractMarkers("class Main {

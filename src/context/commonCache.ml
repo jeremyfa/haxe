@@ -81,6 +81,17 @@ let get_cache com = match com.Common.cache with
 (* Set while the server types again, on its own, what a change made stale (Server) *)
 let refreshing = ref false
 
+(* Set while a request checks the whole project (the diagnostics of no file, in a server that keeps dependents): it
+   types again what changed and what is stale, the way the refresh does, and gives way the same way when something
+   else is asked (Compiler.process_actx sets it, Server clears it once the request is over) *)
+let global_check = ref false
+
+(* Set when the refresh, or a check of the whole project, gave way to a request: nothing of what it typed is kept *)
+let refresh_interrupted = ref false
+
+(* Raised by every module the refresh, or a check of the whole project, asks for once it gave way (Server.type_module) *)
+exception Interrupted
+
 (* Set when a type could not be filled in place (it is not what it was: a class that became an abstract), until the
    stale modules were typed again: they still point to the type that was there, and what is typed against them in
    the meantime would be told that a type is not itself. *)
@@ -171,6 +182,12 @@ let module_imprint m =
 (* The modules to type again from nothing, with new types: see [taint_dependents] *)
 let typed_afresh : (string * path,unit) Hashtbl.t = Hashtbl.create 0
 
+(* The modules the request being cached typed, and did not take from the cache: they were typed against what the
+   modules they depend on show now, so a change of what those show does not make them stale. Whether what they
+   show changed in turn is told by their own imprint. *)
+let typed_now : (string * path,unit) Hashtbl.t = Hashtbl.create 0
+(* (emptied when a request starts: Server.process) *)
+
 let taint_dependents cs old =
 	(* By name and not by the module itself: a module that was kept while what it depends on was typed again still
 	   names, among what it depends on, the module that was there before. *)
@@ -180,7 +197,7 @@ let taint_dependents cs old =
 	let seen = Hashtbl.create 0 in
 	let rec loop k =
 		List.iter (fun m ->
-			if not (Hashtbl.mem seen (key m)) then begin
+			if not (Hashtbl.mem seen (key m)) && not (Hashtbl.mem typed_now (key m)) then begin
 				Hashtbl.add seen (key m) ();
 				m.m_extra.m_cache_state <- MSBad (Tainted stale_reason);
 				(* Every module that points to one of these is one of these: they are typed again the way they
@@ -250,6 +267,7 @@ let note_module cs com cc m =
 		| None -> ()
 	end else begin
 		let old = cc#find_module_opt m.m_path in
+		(match old with Some old when old == m -> () | _ -> Hashtbl.replace typed_now (m.m_extra.m_sign,m.m_path) ());
 		(* (the module it takes the place of is not to be used any more by a module that still names it among what it
 		   depends on, whatever it was marked with) *)
 		(match old with Some old when old != m -> old.m_extra.m_cache_state <- MSBad (Tainted "replaced") | _ -> ());
@@ -392,6 +410,11 @@ let rec cache_context_partially cs com keep =
 			cc#cache_module m.m_path m;
 			keep_stale com m;
 			incr num
+		end else if keeps_dependents com then begin
+			(* A module that has errors is not cached, but what it shows now is what its dependents are typed
+			   against: when that changed, they are stale, and the next check of the whole project types them *)
+			let cc = if m.m_extra.m_sign == sign then cc else cs#get_context m.m_extra.m_sign in
+			note_module cs com cc m
 		end
 	);
 	let n = !num + (match com.get_macros() with
